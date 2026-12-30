@@ -70,6 +70,19 @@ fn write_version(path: &Path, version: u64) {
     let _ = std::fs::write(path, serde_json::json!({ "version": version }).to_string());
 }
 
+/// Current resident set size in KB, read from /proc/self/status (Linux container).
+fn read_rss_kb() -> u64 {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find(|l| l.starts_with("VmRSS:"))
+                .and_then(|l| l.split_whitespace().nth(1))
+                .and_then(|v| v.parse().ok())
+        })
+        .unwrap_or(0)
+}
+
 #[tokio::main]
 async fn main() {
     tracing_subscriber::fmt::init();
@@ -258,6 +271,7 @@ async function refresh(){
     if(s.last_cycle) html+=`Последний цикл: <b>${s.last_cycle.snapshot}</b>, ПК: ${s.last_cycle.cloned_pcs}, время: ${new Date(s.last_cycle.at*1000).toLocaleString()}`;
     else html+='Цикл ещё не выполнялся';
     if(s.last_error) html+=` <span class="err">Ошибка: ${s.last_error}</span>`;
+    if(s.memory_kb) html+=`<br>Память: ${(s.memory_kb/1024).toFixed(1)} МБ`;
     document.getElementById('status').innerHTML=html;
     const tb=document.querySelector('#pcs tbody'); tb.innerHTML='';
     (s.pcs||[]).forEach(p=>{ const tr=document.createElement('tr'); tr.innerHTML=`<td>${p.name}</td><td>${p.version||'—'}</td>`; tb.appendChild(tr); });
@@ -327,7 +341,9 @@ async fn post_config(
     axum::http::StatusCode::OK
 }
 
-async fn get_status(State(ws): State<WebState>) -> Json<RunStatus> {
+async fn get_status(State(ws): State<WebState>) -> Json<serde_json::Value> {
     let s = ws.status.read().await;
-    Json(s.clone())
+    let mut val = serde_json::to_value(&*s).unwrap_or_default();
+    val["memory_kb"] = serde_json::json!(read_rss_kb());
+    Json(val)
 }
