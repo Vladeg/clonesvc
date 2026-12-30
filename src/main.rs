@@ -308,12 +308,12 @@ async function refresh(){
     if(s.last_error) html+=` <span class="err">Ошибка: ${s.last_error}</span>`;
     if(s.memory_kb) html+=`<br>Память: ${(s.memory_kb/1024).toFixed(1)} МБ`;
     document.getElementById('status').innerHTML=html;
-    const pcs=(s.pcs||[]).slice().sort((a,b)=>a.name.localeCompare(b.name));
+    const pcs=(s.pcs||[]).slice().sort((a,b)=>a.name.localeCompare(b.name, undefined, { numeric: true }));
     const tb=document.querySelector('#pcs tbody'); tb.innerHTML='';
     pcs.forEach(p=>{ const tr=document.createElement('tr'); tr.innerHTML=`<td>${p.name}</td><td>${p.version||'—'}</td>`; tb.appendChild(tr); });
     const avail=(s.available_pcs||[]);
     const key=avail.join(',');
-    if(key!==lastAvail){ lastAvail=key; renderPcList(avail.slice().sort((a,b)=>a.localeCompare(b))); }
+    if(key!==lastAvail){ lastAvail=key; renderPcList(avail.slice().sort((a,b)=>a.localeCompare(b, undefined, { numeric: true }))); }
   }catch(e){ document.getElementById('status').innerHTML='<span class="err">'+e+'</span>'; }
 }
 async function loadCfg(){
@@ -323,7 +323,7 @@ async function loadCfg(){
   document.querySelector('[name=cleanup_enabled]').checked=!!c.cleanup_enabled;
   managedSet=new Set((c.managed_pcs||[]).map(s=>s.toLowerCase()));
   const s=await (await fetch('/api/status')).json();
-  renderPcList((s.available_pcs||[]).slice().sort((a,b)=>a.localeCompare(b)));
+  renderPcList((s.available_pcs||[]).slice().sort((a,b)=>a.localeCompare(b, undefined, { numeric: true })));
 }
 document.getElementById('cfg').addEventListener('submit',async ev=>{
   ev.preventDefault();
