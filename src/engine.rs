@@ -83,7 +83,7 @@ pub async fn ensure_targets(
         if existing_target_names.iter().any(|t| t.eq_ignore_ascii_case(pc)) {
             continue;
         }
-        let clone_dst = format!("Games/cln-{}", pc);
+        let clone_dst = format!("Games/cln-{}", pc.to_lowercase());
         api.snapshot_clone(snapshot_id, &clone_dst).await?;
         let ext = api
             .extent_create(&format!("ext-{}", pc), &format!("zvol/{clone_dst}"))

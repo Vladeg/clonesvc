@@ -325,12 +325,13 @@ impl TrueNasApi for ReqwestTrueNas {
     }
 
     async fn target_create(&self, name: &str) -> Result<Target, String> {
-        let body = serde_json::json!({ "name": name, "toid": "000000000001" });
+        // TrueNAS requires the target name in lowercase; "toid" is not accepted.
+        let body = serde_json::json!({ "name": name.to_lowercase() });
         let res = self.post_json("/iscsi/target", &body).await?;
         let v: serde_json::Value = res.json().await.map_err(|e| e.to_string())?;
         Ok(Target {
             id: v["id"].as_i64().unwrap_or(0),
-            name: name.to_string(),
+            name: name.to_lowercase(),
         })
     }
 
