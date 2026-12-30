@@ -10,8 +10,10 @@ RUN cargo build --release
 
 # ---- рантайм ----
 FROM debian:stable-slim
+# iputils-ping: ICMP liveness probing (ClubFoundry host-liveness). The container
+# runs as root on the host network, so raw ICMP works.
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates curl \
+    && apt-get install -y --no-install-recommends ca-certificates curl iputils-ping \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=build /app/target/release/clonesvc /usr/local/bin/clonesvc
 EXPOSE 3000

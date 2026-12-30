@@ -7,8 +7,8 @@ use axum::{
 use clonesvc::config::Config;
 use clonesvc::engine::{
     cleanup_unused, cleanup_unused_clones, discover_pcs, discover_targets, ensure_targets,
-    load_switch_state, manage_switches, now_secs, run_cycle_online, save_switch_state,
-    switch_state_path, PcState, PcSwitchState,
+    load_switch_state, manage_switches, now_secs, online_via_ping, pc_ips_path, run_cycle_online,
+    save_switch_state, switch_state_path, PcState, PcSwitchState,
 };
 use clonesvc::truenas::{TrueNasApi, WsTrueNas};
 use std::net::SocketAddr;
@@ -217,7 +217,11 @@ async fn main() {
                     !disk.eq_ignore_ascii_case(&source) && is_managed(&t.name)
                 })
                 .collect();
-            let online = api.iscsi_online_targets().await;
+            // Liveness via ICMP ping (ClubFoundry host-liveness), not the
+            // iSCSI session: SCST keeps a dead session open through a reboot, so
+            // session presence cannot tell an online PC from a rebooting one.
+            let target_names: Vec<String> = targets.iter().map(|t| t.name.clone()).collect();
+            let online = online_via_ping(&api, &target_names, &pc_ips_path()).await;
             match run_cycle_online(&api, &source, &targets, &snap_name, &online).await {
                 Ok(updates) => {
                     let switched = updates.iter().filter(|(_, s)| s.status == "switched").count();
@@ -298,9 +302,14 @@ async fn main() {
                 _ = api.wait_event() => {}
                 _ = tokio::time::sleep(std::time::Duration::from_secs(30)) => {}
             }
-            let online = api.iscsi_online_targets().await;
             let snapshot: std::collections::HashMap<String, PcSwitchState> = mon_deferred.read().await.clone();
             if !snapshot.is_empty() {
+                // Liveness via ICMP ping for the tracked PCs (ClubFoundry
+                // host-liveness). The iSCSI session is not used: SCST keeps a
+                // dead session open through a reboot, so it cannot distinguish an
+                // online PC from a rebooting one.
+                let pcs: Vec<String> = snapshot.keys().cloned().collect();
+                let online = online_via_ping(&api, &pcs, &pc_ips_path()).await;
                 let offline_deferred: Vec<String> = snapshot
                     .keys()
                     .filter(|k| !online.iter().any(|o| o.eq_ignore_ascii_case(k)))

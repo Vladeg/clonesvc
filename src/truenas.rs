@@ -74,6 +74,9 @@ pub trait TrueNasApi: Send + Sync {
     async fn iscsi_initiator_list(&self) -> Vec<IscsiInitiator>;
     /// names of targets with an active iSCSI session (PCs currently connected)
     async fn iscsi_online_targets(&self) -> Vec<String>;
+    /// (target name, initiator IP) pairs from active iSCSI sessions — the PC's
+    /// IP for ICMP liveness probing (ClubFoundry pings computers.ip_address).
+    async fn iscsi_session_ips(&self) -> Vec<(String, String)>;
     /// list dataset names under a prefix (e.g. "Games/cln-") — for clone cleanup
     async fn dataset_list(&self, prefix: &str) -> Vec<String>;
     /// list iSCSI extents (id, name, disk) — which clones are in use
@@ -94,6 +97,7 @@ pub struct MockTrueNas {
     pub datasets: std::sync::Mutex<Vec<String>>,
     pub extents: std::sync::Mutex<Vec<Extent>>,
     pub online: std::sync::Mutex<Vec<String>>,
+    pub session_ips: std::sync::Mutex<Vec<(String, String)>>,
 }
 
 impl MockTrueNas {
@@ -147,6 +151,10 @@ impl TrueNasApi for MockTrueNas {
     async fn iscsi_online_targets(&self) -> Vec<String> {
         self.log("iscsi_online_targets");
         self.online.lock().unwrap().clone()
+    }
+    async fn iscsi_session_ips(&self) -> Vec<(String, String)> {
+        self.log("iscsi_session_ips");
+        self.session_ips.lock().unwrap().clone()
     }
     async fn dataset_list(&self, _prefix: &str) -> Vec<String> {
         self.log("dataset_list");
@@ -203,6 +211,25 @@ fn session_target_names(sessions: &[serde_json::Value]) -> Vec<String> {
             let nl = n.to_lowercase();
             if !out.iter().any(|x| x.to_lowercase() == nl) {
                 out.push(n);
+            }
+        }
+    }
+    out
+}
+
+/// (target name, initiator IP) pairs from iSCSI session entries. The initiator
+/// IP is what we ICMP-probe for liveness. Deduplicated by target name.
+fn session_target_ips(sessions: &[serde_json::Value]) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    for s in sessions {
+        let name = s["target_alias"]
+            .as_str()
+            .map(|n| n.to_string())
+            .or_else(|| s["target"].as_str().and_then(|t| t.rsplit_once(':').map(|(_, n)| n.to_string())));
+        let ip = s["initiator_addr"].as_str().map(|i| i.to_string());
+        if let (Some(n), Some(ip)) = (name, ip) {
+            if !ip.is_empty() && !out.iter().any(|(x, _)| x.eq_ignore_ascii_case(&n)) {
+                out.push((n, ip));
             }
         }
     }
@@ -473,6 +500,16 @@ impl TrueNasApi for ReqwestTrueNas {
             Ok(r) => {
                 let v: Vec<serde_json::Value> = r.json().await.unwrap_or_default();
                 session_target_names(&v)
+            }
+            Err(_) => Vec::new(),
+        }
+    }
+
+    async fn iscsi_session_ips(&self) -> Vec<(String, String)> {
+        match self.get("/iscsi/global/sessions").await {
+            Ok(r) => {
+                let v: Vec<serde_json::Value> = r.json().await.unwrap_or_default();
+                session_target_ips(&v)
             }
             Err(_) => Vec::new(),
         }
@@ -828,6 +865,13 @@ impl TrueNasApi for WsTrueNas {
     async fn iscsi_online_targets(&self) -> Vec<String> {
         match self.call("iscsi.global.sessions", serde_json::json!([])).await {
             Ok(v) => v.as_array().map(|a| session_target_names(a)).unwrap_or_default(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    async fn iscsi_session_ips(&self) -> Vec<(String, String)> {
+        match self.call("iscsi.global.sessions", serde_json::json!([])).await {
+            Ok(v) => v.as_array().map(|a| session_target_ips(a)).unwrap_or_default(),
             Err(_) => Vec::new(),
         }
     }

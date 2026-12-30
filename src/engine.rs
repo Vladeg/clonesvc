@@ -1,3 +1,4 @@
+use crate::ping;
 use crate::truenas::{IscsiTarget, TrueNasApi};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -41,6 +42,44 @@ pub fn save_switch_state(path: &Path, map: &HashMap<String, PcSwitchState>) {
         let _ = std::fs::create_dir_all(parent);
     }
     let _ = std::fs::write(path, serde_json::to_string_pretty(map).unwrap_or_default());
+}
+
+/// Persisted last-known PC IP map (ClubFoundry `computers.ip_address`): the IP
+/// is harvested from iSCSI sessions and kept so a PC whose session has dropped
+/// can still be ICMP-probed for liveness.
+pub fn pc_ips_path() -> PathBuf {
+    std::env::var("PC_IPS_PATH")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| "/app/data/pc_ips.json".into())
+}
+
+pub fn load_pc_ips(path: &Path) -> HashMap<String, String> {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<HashMap<String, String>>(&s).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_pc_ips(path: &Path, map: &HashMap<String, String>) {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(path, serde_json::to_string_pretty(map).unwrap_or_default());
+}
+
+/// Liveness of the given PCs via ICMP (ClubFoundry host-liveness), replacing the
+/// unreliable iSCSI-session presence check. Harvests each PC's IP from active
+/// sessions into the persisted map, then pings concurrently. Returns the subset
+/// of `pcs` that are UP. Fail-closed: no IP / broken ping => treated as UP.
+pub async fn online_via_ping(api: &dyn TrueNasApi, pcs: &[String], ip_path: &Path) -> Vec<String> {
+    let mut ips = load_pc_ips(ip_path);
+    for (name, ip) in api.iscsi_session_ips().await {
+        if !ip.is_empty() {
+            ips.insert(name.to_lowercase(), ip);
+        }
+    }
+    save_pc_ips(ip_path, &ips);
+    ping::online_pcs(pcs, &ips).await
 }
 
 pub fn now_secs() -> u64 {
