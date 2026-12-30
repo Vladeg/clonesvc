@@ -1,7 +1,7 @@
 use axum::{
     extract::State,
     response::{Html, IntoResponse},
-    routing::get,
+    routing::{get, post},
     Json, Router,
 };
 use clonesvc::config::Config;
@@ -50,6 +50,8 @@ struct WebState {
     config: AppState,
     status: StatusState,
     config_path: PathBuf,
+    /// Wakes the scheduler to run a cycle immediately (manual create).
+    notify: Arc<tokio::sync::Notify>,
 }
 
 fn state_path() -> PathBuf {
@@ -104,12 +106,14 @@ async fn main() {
     let port = cfg.port;
     let state: AppState = Arc::new(RwLock::new(cfg.clone()));
     let status: StatusState = Arc::new(RwLock::new(RunStatus::default()));
+    let notify: Arc<tokio::sync::Notify> = Arc::new(tokio::sync::Notify::new());
 
     // Цикл-планировщик: по интервалу — снапшот мастера, клон + iSCSI-цепочка на
     // каждый ПК, очистка старых снапшотов по использованию. Идемпотентен.
     // Ошибки (TrueNAS недоступен) логируются, службу не роняют.
     let st = state.clone();
     let st_status = status.clone();
+    let st_notify = notify.clone();
     let host = cfg.truenas_host.clone();
     let key = cfg.truenas_api_key.clone();
 
@@ -163,7 +167,12 @@ async fn main() {
             let pcs: Vec<String> = raw_pcs.into_iter().filter(|p| is_managed(p)).collect();
             if targets.is_empty() && pcs.is_empty() {
                 tracing::warn!("no iSCSI targets and no initiators; skipping cycle");
-                tokio::time::sleep(std::time::Duration::from_secs(interval.max(1) as u64 * 60)).await;
+                let notified = st_notify.notified();
+                tokio::pin!(notified);
+                tokio::select! {
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(interval.max(1) as u64 * 60)) => {}
+                    _ = &mut notified => {}
+                }
                 continue;
             }
             let sp = state_path();
@@ -245,7 +254,12 @@ async fn main() {
                     s.last_error = Some(e);
                 }
             }
-            tokio::time::sleep(std::time::Duration::from_secs(interval.max(1) as u64 * 60)).await;
+            let notified = st_notify.notified();
+            tokio::pin!(notified);
+            tokio::select! {
+                _ = tokio::time::sleep(std::time::Duration::from_secs(interval.max(1) as u64 * 60)) => {}
+                _ = &mut notified => {}
+            }
         }
     });
 
@@ -253,12 +267,14 @@ async fn main() {
         config: state.clone(),
         status: status.clone(),
         config_path: config_path.clone(),
+        notify: notify.clone(),
     };
     let app = Router::new()
         .route("/", get(dashboard))
         .route("/health", get(health))
         .route("/api/config", get(get_config).post(post_config))
         .route("/api/status", get(get_status))
+        .route("/api/create", post(post_create))
         .with_state(web);
 
     let addr = SocketAddr::from(([0, 0, 0, 0], port));
@@ -269,9 +285,9 @@ async fn main() {
 
 async fn dashboard() -> Html<&'static str> {
     Html(r#"<!doctype html><html lang="ru"><head><meta charset="utf-8"><title>Clone Service</title>
-<style>body{font-family:sans-serif;margin:2rem;max-width:760px}table{border-collapse:collapse;width:100%}td,th{border:1px solid #ccc;padding:6px;text-align:left}tr:nth-child(even){background:#f7f7f7}.err{color:#b000}label{display:block;margin:.6rem 0 .2rem}input{padding:4px}fieldset{border:1px solid #ccc;margin:.6rem 0;padding:.6rem}fieldset label{display:inline-block;margin:4px 12px 4px 0}</style>
+<style>body{font-family:sans-serif;margin:2rem;max-width:760px}table{border-collapse:collapse;width:100%}td,th{border:1px solid #ccc;padding:6px;text-align:left}tr:nth-child(even){background:#f7f7f7}.err{color:#b000}label{display:block;margin:.6rem 0 .2rem}input{padding:4px}fieldset{border:1px solid #ccc;margin:.6rem 0;padding:.6rem}fieldset label{display:inline-block;margin:4px 12px 4px 0}small.ver{font-size:.55em;color:#888;font-weight:normal}button{padding:6px 14px;margin-top:.5rem}</style>
 </head><body>
-<h1>Clone Service</h1>
+<h1>Clone Service <small class="ver" id="version"></small></h1>
 <p>Статус обновляется автоматически.</p>
 <h2>Статус</h2>
 <div id="status">загрузка…</div>
@@ -281,17 +297,22 @@ async fn dashboard() -> Html<&'static str> {
 <form id="cfg">
 <label>Интервал (минуты)<input name="interval_minutes" type="number" min="1"></label>
 <label>Источник (ZVOL)<input name="source_zvol"></label>
-<fieldset><legend>Ручное создание — отметить нужные ПК</legend><div id="pc-list">загрузка…</div></fieldset>
 <label><input name="cleanup_enabled" type="checkbox"> Очистка старых версий</label>
-<button type="submit">Сохранить</button> <span id="save-msg"></span>
+<div><button type="submit">Сохранить</button> <span id="save-msg"></span></div>
+</form>
+<h2>Ручное создание</h2>
+<form id="create">
+<fieldset><legend>Отметить нужные ПК для создания/пересоздания</legend><div id="pc-list">загрузка…</div></fieldset>
+<div><button type="submit">Выполнить</button> <span id="create-msg"></span></div>
 </form>
 <script>
 let managedSet=new Set();
 let lastAvail='';
+function sortNames(arr){ return arr.slice().sort((a,b)=>a.localeCompare(b, undefined, { numeric: true })); }
 function renderPcList(available){
   const box=document.getElementById('pc-list'); box.innerHTML='';
   if(!available.length){ box.textContent='нет обнаруженных ПК'; return; }
-  available.forEach(name=>{
+  sortNames(available).forEach(name=>{
     const label=document.createElement('label');
     const cb=document.createElement('input'); cb.type='checkbox'; cb.value=name;
     cb.checked=managedSet.has(name.toLowerCase());
@@ -313,8 +334,11 @@ async function refresh(){
     pcs.forEach(p=>{ const tr=document.createElement('tr'); tr.innerHTML=`<td>${p.name}</td><td>${p.version||'—'}</td>`; tb.appendChild(tr); });
     const avail=(s.available_pcs||[]);
     const key=avail.join(',');
-    if(key!==lastAvail){ lastAvail=key; renderPcList(avail.slice().sort((a,b)=>a.localeCompare(b, undefined, { numeric: true }))); }
+    if(key!==lastAvail){ lastAvail=key; renderPcList(avail); }
   }catch(e){ document.getElementById('status').innerHTML='<span class="err">'+e+'</span>'; }
+}
+async function loadVersion(){
+  try{ const r=await fetch('/health'); const h=await r.json(); document.getElementById('version').textContent='v'+h.version; }catch(e){}
 }
 async function loadCfg(){
   const r=await fetch('/api/config'); const c=await r.json();
@@ -323,19 +347,24 @@ async function loadCfg(){
   document.querySelector('[name=cleanup_enabled]').checked=!!c.cleanup_enabled;
   managedSet=new Set((c.managed_pcs||[]).map(s=>s.toLowerCase()));
   const s=await (await fetch('/api/status')).json();
-  renderPcList((s.available_pcs||[]).slice().sort((a,b)=>a.localeCompare(b, undefined, { numeric: true })));
+  renderPcList(s.available_pcs||[]);
 }
 document.getElementById('cfg').addEventListener('submit',async ev=>{
   ev.preventDefault();
   const f=ev.target;
-  const checked=[...document.querySelectorAll('#pc-list input:checked')].map(cb=>cb.value);
   const body={ interval_minutes:+f.interval_minutes.value, source_zvol:f.source_zvol.value,
-    managed_pcs:checked, cleanup_enabled:f.cleanup_enabled.checked };
+    cleanup_enabled:f.cleanup_enabled.checked };
   const r=await fetch('/api/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
   document.getElementById('save-msg').textContent=r.ok?'сохранено':'ошибка';
+});
+document.getElementById('create').addEventListener('submit',async ev=>{
+  ev.preventDefault();
+  const checked=[...document.querySelectorAll('#pc-list input:checked')].map(cb=>cb.value);
+  const r=await fetch('/api/create',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({pcs:checked})});
+  document.getElementById('create-msg').textContent=r.ok?'выполняется…':'ошибка';
   if(r.ok){ managedSet=new Set(checked.map(s=>s.toLowerCase())); }
 });
-loadCfg(); refresh(); setInterval(refresh,5000);
+loadVersion(); loadCfg(); refresh(); setInterval(refresh,5000);
 </script>
 </body></html>"#)
 }
@@ -390,6 +419,29 @@ async fn post_config(
         tracing::warn!("config save failed: {e}");
         return axum::http::StatusCode::INTERNAL_SERVER_ERROR;
     }
+    axum::http::StatusCode::OK
+}
+
+/// Manual create/recreate: set the managed PCs from the checked list and wake the
+/// scheduler to run a cycle immediately, so targets/clones for those PCs are
+/// created now (not waiting for the next scheduled cycle).
+async fn post_create(
+    State(ws): State<WebState>,
+    Json(body): Json<serde_json::Value>,
+) -> axum::http::StatusCode {
+    let pcs: Vec<String> = body
+        .get("pcs")
+        .and_then(|x| x.as_array())
+        .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
+        .unwrap_or_default();
+    {
+        let mut cur = ws.config.write().await;
+        cur.managed_pcs = pcs;
+        if let Err(e) = cur.save(&ws.config_path) {
+            tracing::warn!("config save failed: {e}");
+        }
+    }
+    ws.notify.notify_one();
     axum::http::StatusCode::OK
 }
 
