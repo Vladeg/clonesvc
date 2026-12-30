@@ -256,7 +256,14 @@ impl TrueNasApi for ReqwestTrueNas {
 
     async fn snapshot_create(&self, dataset: &str, name: &str) -> Result<Snapshot, String> {
         let body = serde_json::json!({ "dataset": dataset, "name": name });
-        let res = self.post_json("/pool/snapshot", &body).await?;
+        let res = match self.post_json("/pool/snapshot", &body).await {
+            Ok(r) => r,
+            // idempotent: snapshot already exists — treat as success.
+            Err(e) if e.contains("already exists") => {
+                return Ok(Snapshot { id: format!("{dataset}@{name}"), name: name.to_string() });
+            }
+            Err(e) => return Err(e),
+        };
         let v: serde_json::Value = res.json().await.map_err(|e| e.to_string())?;
         Ok(Snapshot {
             id: v["id"].as_str().unwrap_or("").to_string(),
@@ -272,8 +279,12 @@ impl TrueNasApi for ReqwestTrueNas {
                     .map(|a| {
                         a.iter()
                             .filter_map(|s| {
-                                let name = s["name"].as_str()?.to_string();
                                 let id = s["id"].as_str().unwrap_or("").to_string();
+                                // snapshot name: from "name", else derive from "id" (dataset@snap).
+                                let name = s["name"]
+                                    .as_str()
+                                    .map(|n| n.to_string())
+                                    .or_else(|| id.rsplit_once('@').map(|(_, n)| n.to_string()))?;
                                 Some(Snapshot { id, name })
                             })
                             .collect()
@@ -299,7 +310,7 @@ impl TrueNasApi for ReqwestTrueNas {
     }
 
     async fn extent_create(&self, name: &str, disk: &str) -> Result<Extent, String> {
-        let body = serde_json::json!({ "type": "DISK", "disk": disk, "avae_enable": false });
+        let body = serde_json::json!({ "name": name, "type": "DISK", "disk": disk });
         let res = self.post_json("/iscsi/extent", &body).await?;
         let v: serde_json::Value = res.json().await.map_err(|e| e.to_string())?;
         Ok(Extent {
