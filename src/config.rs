@@ -36,7 +36,7 @@ impl Default for Config {
             auto_update: true,
             update_window: Some("00:00-05:00".to_string()),
             cleanup_enabled: false,
-            exclude_targets: vec!["original".to_string()],
+            exclude_targets: Vec::new(),
         }
     }
 }

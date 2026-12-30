@@ -79,7 +79,13 @@ async fn main() {
             let targets: Vec<_> = discover_targets(&api)
                 .await
                 .into_iter()
-                .filter(|t| !exclude.iter().any(|e| e.eq_ignore_ascii_case(&t.name)))
+                .filter(|t| {
+                    // skip the master target: its extent points directly at the source zvol
+                    // (a clone target's extent points at a cln-* / *_Clone instead).
+                    let disk = t.extent_disk.trim_start_matches("zvol/");
+                    !disk.eq_ignore_ascii_case(&source)
+                        && !exclude.iter().any(|e| e.eq_ignore_ascii_case(&t.name))
+                })
                 .collect();
             let pcs: Vec<String> = discover_pcs(&api)
                 .await
