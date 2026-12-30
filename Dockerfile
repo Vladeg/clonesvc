@@ -1,6 +1,10 @@
 # ---- сборка ----
 FROM rust:slim AS build
 WORKDIR /app
+# ring (через rustls) требует C-компилятор; в rust:slim его нет
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends build-essential pkg-config \
+    && rm -rf /var/lib/apt/lists/*
 COPY . .
 RUN cargo build --release
 
