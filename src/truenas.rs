@@ -96,6 +96,137 @@ impl TrueNasApi for MockTrueNas {
     }
 }
 
+/// Конкретный HTTP-клиент к TrueNAS API v2 (`/api/v2.0`, Bearer по API-ключу).
+pub struct ReqwestTrueNas {
+    client: reqwest::Client,
+    base: String,
+    api_key: String,
+}
+
+impl ReqwestTrueNas {
+    pub fn new(host: &str, api_key: &str) -> Self {
+        Self {
+            client: reqwest::Client::new(),
+            base: format!("{}/api/v2.0", host.trim_end_matches('/')),
+            api_key: api_key.to_string(),
+        }
+    }
+
+    async fn get(&self, path: &str) -> Result<reqwest::Response, String> {
+        self.client
+            .get(format!("{}{}", self.base, path))
+            .bearer_auth(&self.api_key)
+            .send()
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    async fn post_json(&self, path: &str, body: &serde_json::Value) -> Result<reqwest::Response, String> {
+        self.client
+            .post(format!("{}{}", self.base, path))
+            .bearer_auth(&self.api_key)
+            .json(body)
+            .send()
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    async fn delete(&self, path: &str) -> Result<reqwest::Response, String> {
+        self.client
+            .delete(format!("{}{}", self.base, path))
+            .bearer_auth(&self.api_key)
+            .send()
+            .await
+            .map_err(|e| e.to_string())
+    }
+}
+
+#[async_trait::async_trait]
+impl TrueNasApi for ReqwestTrueNas {
+    async fn system_info(&self) -> Result<SystemInfo, String> {
+        let res = self.get("/system/info").await?;
+        let v: serde_json::Value = res.json().await.map_err(|e| e.to_string())?;
+        Ok(SystemInfo {
+            hostname: v["hostname"].as_str().unwrap_or("").to_string(),
+            version: v["version"].as_str().unwrap_or("").to_string(),
+        })
+    }
+
+    async fn snapshot_create(&self, dataset: &str, name: &str) -> Result<Snapshot, String> {
+        let body = serde_json::json!({ "dataset": dataset, "name": name });
+        let res = self.post_json("/pool/snapshot", &body).await?;
+        let v: serde_json::Value = res.json().await.map_err(|e| e.to_string())?;
+        Ok(Snapshot {
+            id: v["id"].as_str().unwrap_or("").to_string(),
+            name: name.to_string(),
+        })
+    }
+
+    async fn snapshot_list(&self, dataset: &str) -> Vec<Snapshot> {
+        match self.get(&format!("/pool/snapshot?dataset={dataset}")).await {
+            Ok(r) => {
+                let v: serde_json::Value = r.json().await.unwrap_or_default();
+                v.as_array()
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|s| {
+                                let name = s["name"].as_str()?.to_string();
+                                let id = s["id"].as_str().unwrap_or("").to_string();
+                                Some(Snapshot { id, name })
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            }
+            Err(_) => Vec::new(),
+        }
+    }
+
+    async fn snapshot_clone(&self, snapshot: &str, dataset_dst: &str) -> Result<(), String> {
+        let body = serde_json::json!({ "snapshot": snapshot, "dataset_dst": dataset_dst });
+        self.post_json("/pool/snapshot/clone", &body).await?;
+        Ok(())
+    }
+
+    async fn snapshot_delete(&self, name: &str) -> Result<(), String> {
+        self.delete(&format!("/pool/snapshot/{name}")).await?;
+        Ok(())
+    }
+
+    async fn extent_create(&self, name: &str, disk: &str) -> Result<Extent, String> {
+        let body = serde_json::json!({ "type": "DISK", "disk": disk, "avae_enable": false });
+        let res = self.post_json("/iscsi/extent", &body).await?;
+        let v: serde_json::Value = res.json().await.map_err(|e| e.to_string())?;
+        Ok(Extent {
+            id: v["id"].as_i64().unwrap_or(0),
+            name: name.to_string(),
+            disk: disk.to_string(),
+        })
+    }
+
+    async fn target_create(&self, name: &str) -> Result<Target, String> {
+        let body = serde_json::json!({ "name": name, "toid": "000000000001" });
+        let res = self.post_json("/iscsi/target", &body).await?;
+        let v: serde_json::Value = res.json().await.map_err(|e| e.to_string())?;
+        Ok(Target {
+            id: v["id"].as_i64().unwrap_or(0),
+            name: name.to_string(),
+        })
+    }
+
+    async fn targetextent_create(&self, target: i64, extent: i64, lunid: i64) -> Result<TargetExtent, String> {
+        let body = serde_json::json!({ "target": target, "extent": extent, "lunid": lunid });
+        let res = self.post_json("/iscsi/targetextent", &body).await?;
+        let v: serde_json::Value = res.json().await.map_err(|e| e.to_string())?;
+        Ok(TargetExtent {
+            id: v["id"].as_i64().unwrap_or(0),
+            target,
+            extent,
+            lunid,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -130,5 +261,22 @@ mod tests {
         assert_eq!(te.target, tgt.id);
         assert_eq!(te.extent, ext.id);
         assert_eq!(te.lunid, 0);
+    }
+
+    #[tokio::test]
+    async fn reqwest_system_info_parses_response() {
+        let mock = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/api/v2.0/system/info"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"hostname": "truenas", "version": "25.10.1"})),
+            )
+            .mount(&mock)
+            .await;
+        let api = ReqwestTrueNas::new(&mock.uri(), "test-key");
+        let info = api.system_info().await.unwrap();
+        assert_eq!(info.hostname, "truenas");
+        assert_eq!(info.version, "25.10.1");
     }
 }

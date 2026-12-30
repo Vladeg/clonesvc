@@ -5,9 +5,12 @@ use axum::{
     Json, Router,
 };
 use clonesvc::config::Config;
+use clonesvc::engine::{cleanup_unused, run_cycle, PcState};
+use clonesvc::truenas::ReqwestTrueNas;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::RwLock;
 use tracing::info;
 
@@ -29,19 +32,44 @@ async fn main() {
         }
     };
     let port = cfg.port;
-    let state: AppState = Arc::new(RwLock::new(cfg));
+    let state: AppState = Arc::new(RwLock::new(cfg.clone()));
 
-    // цикл-планировщик (заглушка): раз в interval_minutes логирует состояние.
-    // реальный цикл клонов через TrueNAS API — следующий stage.
+    // Цикл-планировщик: по интервалу — снапшот мастера, клон + iSCSI-цепочка на
+    // каждый ПК, очистка старых снапшотов по использованию. Идемпотентен.
+    // Ошибки (TrueNAS недоступен) логируются, службу не роняют.
     let st = state.clone();
+    let host = cfg.truenas_host.clone();
+    let key = cfg.truenas_api_key.clone();
+    let initial_pcs: Vec<PcState> = cfg
+        .pcs
+        .iter()
+        .map(|p| PcState { name: p.name.clone(), current_version: None })
+        .collect();
+
     tokio::spawn(async move {
+        let api = ReqwestTrueNas::new(&host, &key);
+        let mut pc_states = initial_pcs; // локально задаче — разделение общего состояния не нужно
         loop {
-            let (src, iv, n) = {
+            let (cfg_snap, interval) = {
                 let c = st.read().await;
-                (c.source_zvol.clone(), c.interval_minutes, c.pcs.len())
+                (c.clone(), c.interval_minutes)
             };
-            info!("cycle: source={src} interval={iv}min pcs={n}");
-            tokio::time::sleep(std::time::Duration::from_secs(iv.max(1) as u64 * 60)).await;
+            let ts = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+            let snap_name = format!("snp-{ts}");
+            match run_cycle(&api, &cfg_snap, &snap_name).await {
+                Ok(res) => {
+                    info!("cycle ok: snapshot={} cloned_pcs={}", res.snapshot_name, res.cloned_pcs);
+                    for p in pc_states.iter_mut() {
+                        p.current_version = Some(snap_name.clone());
+                    }
+                    match cleanup_unused(&api, &cfg_snap.source_zvol, &pc_states).await {
+                        Ok(del) => info!("cleanup: deleted {} old snapshots", del.len()),
+                        Err(e) => tracing::warn!("cleanup failed: {e}"),
+                    }
+                }
+                Err(e) => tracing::warn!("cycle failed (TrueNAS недоступен?): {e}"),
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(interval.max(1) as u64 * 60)).await;
         }
     });
 
