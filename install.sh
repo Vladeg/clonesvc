@@ -11,19 +11,22 @@
 #    видит свои данные в датасете (конфликта нет, пока датасет смонтирован).
 set -eu
 
-# --- API-ключ: из env или запрос ---
-if [ -z "${TRUENAS_API_KEY:-}" ]; then
-    printf "TrueNAS API key: "
-    read API_KEY < /dev/tty 2>/dev/null || read API_KEY
-else
-    API_KEY="$TRUENAS_API_KEY"
-fi
-[ -n "$API_KEY" ] || { echo "API key пустой"; exit 1; }
-
 SOURCE_ZVOL="${SOURCE_ZVOL:-Games/zvolnew}"
 INTERVAL_MINUTES="${INTERVAL_MINUTES:-360}"
 CLEANUP_ENABLED="${CLEANUP_ENABLED:-false}"
 DIR="${CLONESVC_DIR:-/mnt/Games/clonesvc}"
+
+# --- API-ключ: env > существующий .env > запрос ---
+# Ключ НЕ нужно вводить повторно: если .env уже есть, берём оттуда.
+API_KEY="${TRUENAS_API_KEY:-}"
+if [ -z "$API_KEY" ] && [ -f "$DIR/.env" ]; then
+    API_KEY=$(grep '^TRUENAS_API_KEY=' "$DIR/.env" | head -1 | cut -d= -f2-)
+fi
+if [ -z "$API_KEY" ]; then
+    printf "TrueNAS API key: "
+    read API_KEY < /dev/tty 2>/dev/null || read API_KEY
+fi
+[ -n "$API_KEY" ] || { echo "API key пустой"; exit 1; }
 
 echo "=== clonesvc install (ClubFoundry schema) ==="
 
