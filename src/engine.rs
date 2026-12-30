@@ -15,7 +15,13 @@ pub async fn run_cycle(
     cfg: &Config,
     snapshot_name: &str,
 ) -> Result<CycleResult, String> {
-    let snap = api.snapshot_create(&cfg.source_zvol, snapshot_name).await?;
+    // Идемпотентность (ub-mode): если снапшот с таким именем уже есть —
+    // переиспользуем его, повторный запуск не плодит дубли.
+    let existing = api.snapshot_list(&cfg.source_zvol).await;
+    let snap = match existing.iter().find(|s| s.name == snapshot_name) {
+        Some(s) => s.clone(),
+        None => api.snapshot_create(&cfg.source_zvol, snapshot_name).await?,
+    };
     for pc in &cfg.pcs {
         let clone_dst = format!("Games/cln-{}", pc.name);
         api.snapshot_clone(&snap.id, &clone_dst).await?;
@@ -79,12 +85,29 @@ mod tests {
         assert_eq!(res.cloned_pcs, 2);
 
         let calls = m.calls.lock().unwrap();
-        // snapshot_create + (clone + extent + target + targetextent) * 2 = 1 + 8 = 9
-        assert_eq!(calls.len(), 9);
-        assert!(calls[0].contains("snapshot_create"));
-        assert!(calls[1].contains("snapshot_clone"));
+        // snapshot_list + snapshot_create + (clone + extent + target + targetextent) * 2 = 2 + 8 = 10
+        assert_eq!(calls.len(), 10);
+        assert!(calls[0].contains("snapshot_list"));
+        assert!(calls[1].contains("snapshot_create"));
+        assert!(calls[2].contains("snapshot_clone"));
         assert!(calls.iter().any(|c| c.contains("extent_create")));
         assert!(calls.iter().any(|c| c.contains("target_create")));
+        assert!(calls.iter().any(|c| c.contains("targetextent_create")));
+    }
+
+    #[tokio::test]
+    async fn cycle_is_idempotent_reuses_existing_snapshot() {
+        let mut cfg = Config::default();
+        cfg.pcs.push(Pc { name: "pc1".into(), iqn: "iqn.pc1".into() });
+        let m = MockTrueNas::default();
+        // снапшот уже существует — повторный запуск не должен создавать новый
+        *m.snapshots.lock().unwrap() = vec![Snapshot { id: "Games/zvolnew@snp-dup".into(), name: "snp-dup".into() }];
+        let res = run_cycle(&m, &cfg, "snp-dup").await.unwrap();
+        assert_eq!(res.snapshot_name, "snp-dup");
+        let calls = m.calls.lock().unwrap();
+        assert!(!calls.iter().any(|c| c.contains("snapshot_create")), "повторный запуск не должен плодить снапшот");
+        // но клон + iSCSI-цепочка для ПК выполнены
+        assert!(calls.iter().any(|c| c.contains("snapshot_clone")));
         assert!(calls.iter().any(|c| c.contains("targetextent_create")));
     }
 
@@ -95,7 +118,8 @@ mod tests {
         let res = run_cycle(&m, &cfg, "snp-x").await.unwrap();
         assert_eq!(res.cloned_pcs, 0);
         let calls = m.calls.lock().unwrap();
-        assert_eq!(calls.len(), 1); // только snapshot_create
+        // snapshot_list + snapshot_create, без iSCSI-цепочки (ПК нет)
+        assert_eq!(calls.len(), 2);
     }
 
     #[tokio::test]
