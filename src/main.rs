@@ -124,8 +124,17 @@ async fn main() {
                 Err(e) => tracing::warn!("ensure_targets: {e}"),
             }
 
-            // run cycle on all targets (re-discover to include newly created)
-            let targets = discover_targets(&api).await;
+            // run cycle on all targets (re-discover to include newly created),
+            // applying the same master/exclude filter so the master is not cloned.
+            let targets: Vec<_> = discover_targets(&api)
+                .await
+                .into_iter()
+                .filter(|t| {
+                    let disk = t.extent_disk.trim_start_matches("zvol/");
+                    !disk.eq_ignore_ascii_case(&source)
+                        && !exclude.iter().any(|e| e.eq_ignore_ascii_case(&t.name))
+                })
+                .collect();
             match run_cycle(&api, &source, &targets, &snap_name).await {
                 Ok(res) => {
                     info!("cycle ok: snapshot={} cloned_pcs={}", res.snapshot_name, res.cloned_pcs);

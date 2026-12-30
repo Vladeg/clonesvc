@@ -119,11 +119,15 @@ pub async fn cleanup_unused(
 pub async fn cleanup_unused_clones(api: &dyn TrueNasApi, prefix: &str) -> Result<Vec<String>, String> {
     let clones = api.dataset_list(prefix).await;
     let extents = api.extent_list().await;
-    let used: std::collections::HashSet<String> = extents.iter().map(|e| e.disk.clone()).collect();
+    // compare by ZFS path without the "zvol/" prefix, so the extent's disk
+    // format doesn't matter (some TrueNAS versions omit the prefix).
+    let used: std::collections::HashSet<String> = extents
+        .iter()
+        .map(|e| e.disk.trim_start_matches("zvol/").to_string())
+        .collect();
     let mut deleted = Vec::new();
     for c in &clones {
-        let disk = format!("zvol/{c}");
-        if !used.contains(&disk) {
+        if !used.contains(c) {
             api.dataset_delete(c).await?;
             deleted.push(c.clone());
         }
