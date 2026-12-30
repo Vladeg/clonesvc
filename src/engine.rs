@@ -1,4 +1,5 @@
 use crate::truenas::{IscsiTarget, TrueNasApi};
+use tracing::info;
 
 #[derive(Debug, PartialEq)]
 pub struct CycleResult {
@@ -26,14 +27,15 @@ pub async fn run_cycle(
         None => api.snapshot_create(source_zvol, snapshot_name).await?,
     };
     for t in targets {
-        // уникальное имя клона на цикл (метка из имени снапшота), чтобы
-        // повторный запуск не падал на «датасет уже существует»; старые
-        // клоны копятся и удаляются вручную (cleanup выключен).
         let ver = snapshot_name.trim_start_matches("snp-");
         let clone_dst = format!("Games/cln-{}-{}", t.name, ver);
-        api.snapshot_clone(&snap.id, &clone_dst).await?;
-        // switch: re-point this target's extent to the new clone
-        api.extent_update_disk(t.extent_id, &format!("zvol/{clone_dst}")).await?;
+        if let Err(e) = api.snapshot_clone(&snap.id, &clone_dst).await {
+            tracing::warn!("clone {} failed: {e}", clone_dst);
+            continue;
+        }
+        if let Err(e) = api.extent_update_disk(t.extent_id, &format!("zvol/{clone_dst}")).await {
+            tracing::warn!("extent switch for {} failed: {e}", t.name);
+        }
     }
     Ok(CycleResult {
         snapshot_name: snap.name,
@@ -121,6 +123,7 @@ pub async fn cleanup_unused(
 pub async fn cleanup_unused_clones(api: &dyn TrueNasApi, prefix: &str) -> Result<Vec<String>, String> {
     let clones = api.dataset_list(prefix).await;
     let extents = api.extent_list().await;
+    info!("clone cleanup: {} clones found, {} extents", clones.len(), extents.len());
     // compare by ZFS path without the "zvol/" prefix, so the extent's disk
     // format doesn't matter (some TrueNAS versions omit the prefix).
     let used: std::collections::HashSet<String> = extents
