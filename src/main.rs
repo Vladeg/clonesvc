@@ -148,7 +148,7 @@ async fn main() {
                             Ok(del) => info!("cleanup snapshots: deleted {} old", del.len()),
                             Err(e) => tracing::warn!("cleanup snapshots failed: {e}"),
                         }
-                        match cleanup_unused_clones(&api, "Games/cln-").await {
+                        match cleanup_unused_clones(&api, "Games/cln-", &version.to_string()).await {
                             Ok(del) => info!("cleanup clones: deleted {} unused", del.len()),
                             Err(e) => tracing::warn!("cleanup clones failed: {e}"),
                         }

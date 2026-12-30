@@ -122,7 +122,13 @@ pub async fn cleanup_unused(
 
 /// Delete clone ZVOLs that no iSCSI extent references anymore (PC switched to a
 /// newer clone; the old one is orphaned). `prefix` filters clones, e.g. "Games/cln-".
-pub async fn cleanup_unused_clones(api: &dyn TrueNasApi, prefix: &str) -> Result<Vec<String>, String> {
+/// `keep_version` is the current cycle's version: clones of that version are never
+/// deleted, because the PC has not connected to them yet (it reconnects on reboot).
+pub async fn cleanup_unused_clones(
+    api: &dyn TrueNasApi,
+    prefix: &str,
+    keep_version: &str,
+) -> Result<Vec<String>, String> {
     let clones = api.dataset_list(prefix).await;
     let extents = api.extent_list().await;
     info!("clone cleanup: {} clones found, {} extents", clones.len(), extents.len());
@@ -132,8 +138,14 @@ pub async fn cleanup_unused_clones(api: &dyn TrueNasApi, prefix: &str) -> Result
         .iter()
         .map(|e| e.disk.trim_start_matches("zvol/").to_string())
         .collect();
+    let keep_suffix = format!("-{}", keep_version);
     let mut deleted = Vec::new();
     for c in &clones {
+        // keep the just-created clone (PC hasn't connected yet) ...
+        if c.ends_with(&keep_suffix) {
+            continue;
+        }
+        // ... and anything an extent still references.
         if !used.contains(c) {
             api.dataset_delete(c).await?;
             deleted.push(c.clone());
@@ -292,10 +304,26 @@ mod tests {
             Extent { id: 1, name: "e1".into(), disk: "zvol/Games/cln-pc1-2".into() },
             Extent { id: 2, name: "e2".into(), disk: "zvol/Games/cln-pc2-1".into() },
         ];
-        let deleted = cleanup_unused_clones(&m, "Games/cln-").await.unwrap();
+        let deleted = cleanup_unused_clones(&m, "Games/cln-", "2").await.unwrap();
+        // cln-pc1-1 orphaned (extent points at pc1-2) -> deleted.
+        // cln-pc1-2 referenced -> kept. cln-pc2-1 referenced -> kept.
         assert_eq!(deleted, vec!["Games/cln-pc1-1".to_string()]);
         let calls = m.calls.lock().unwrap();
         assert!(calls.iter().any(|c| c == "dataset_delete Games/cln-pc1-1"));
         assert!(!calls.iter().any(|c| c == "dataset_delete Games/cln-pc1-2"));
+    }
+
+    #[tokio::test]
+    async fn cleanup_keeps_current_version_clone() {
+        let m = MockTrueNas::default();
+        *m.datasets.lock().unwrap() = vec![
+            "Games/cln-pc1-3".to_string(), // current version, NOT referenced yet
+        ];
+        *m.extents.lock().unwrap() = vec![]; // no extent points at it (switch pending)
+        let deleted = cleanup_unused_clones(&m, "Games/cln-", "3").await.unwrap();
+        // just-created clone is kept even though no extent references it yet.
+        assert!(deleted.is_empty());
+        let calls = m.calls.lock().unwrap();
+        assert!(!calls.iter().any(|c| c.contains("dataset_delete")));
     }
 }
