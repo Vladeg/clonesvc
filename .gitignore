@@ -3,3 +3,5 @@
 config.json
 *.log
 .env
+JOURNAL.md
+PLAN.md
