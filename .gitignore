@@ -1,4 +1,5 @@
 /target
+/target_t*
 **/*.rs.bk
 config.json
 *.log

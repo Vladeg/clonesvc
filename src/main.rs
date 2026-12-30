@@ -18,6 +18,37 @@ use tracing::info;
 
 type AppState = Arc<RwLock<Config>>;
 
+/// Shared runtime status, updated by the scheduler and read by /api/status.
+#[derive(Default, Clone, serde::Serialize)]
+struct RunStatus {
+    last_cycle: Option<CycleInfo>,
+    last_error: Option<String>,
+    pcs: Vec<PcStatus>,
+}
+
+#[derive(Clone, serde::Serialize)]
+struct CycleInfo {
+    snapshot: String,
+    cloned_pcs: usize,
+    at: u64,
+}
+
+#[derive(Clone, serde::Serialize)]
+struct PcStatus {
+    name: String,
+    version: Option<String>,
+}
+
+type StatusState = Arc<RwLock<RunStatus>>;
+
+/// Shared state for the web handlers: config, runtime status, config file path.
+#[derive(Clone)]
+struct WebState {
+    config: AppState,
+    status: StatusState,
+    config_path: PathBuf,
+}
+
 fn state_path() -> PathBuf {
     std::env::var("STATE_PATH")
         .map(PathBuf::from)
@@ -56,11 +87,13 @@ async fn main() {
     };
     let port = cfg.port;
     let state: AppState = Arc::new(RwLock::new(cfg.clone()));
+    let status: StatusState = Arc::new(RwLock::new(RunStatus::default()));
 
     // Цикл-планировщик: по интервалу — снапшот мастера, клон + iSCSI-цепочка на
     // каждый ПК, очистка старых снапшотов по использованию. Идемпотентен.
     // Ошибки (TrueNAS недоступен) логируются, службу не роняют.
     let st = state.clone();
+    let st_status = status.clone();
     let host = cfg.truenas_host.clone();
     let key = cfg.truenas_api_key.clone();
 
@@ -143,6 +176,23 @@ async fn main() {
                     for t in &targets {
                         pc_states.push(PcState { name: t.name.clone(), current_version: Some(snap_name.clone()) });
                     }
+                    // publish runtime status for /api/status.
+                    {
+                        let mut s = st_status.write().await;
+                        s.last_cycle = Some(CycleInfo {
+                            snapshot: snap_name.clone(),
+                            cloned_pcs: res.cloned_pcs,
+                            at: std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map(|d| d.as_secs())
+                                .unwrap_or(0),
+                        });
+                        s.last_error = None;
+                        s.pcs = targets
+                            .iter()
+                            .map(|t| PcStatus { name: t.name.clone(), version: Some(snap_name.clone()) })
+                            .collect();
+                    }
                     if cleanup {
                         match cleanup_unused(&api, &source, &pc_states).await {
                             Ok(del) => info!("cleanup snapshots: deleted {} old", del.len()),
@@ -154,17 +204,27 @@ async fn main() {
                         }
                     }
                 }
-                Err(e) => tracing::warn!("cycle failed (TrueNAS недоступен?): {e}"),
+                Err(e) => {
+                    tracing::warn!("cycle failed (TrueNAS недоступен?): {e}");
+                    let mut s = st_status.write().await;
+                    s.last_error = Some(e);
+                }
             }
             tokio::time::sleep(std::time::Duration::from_secs(interval.max(1) as u64 * 60)).await;
         }
     });
 
+    let web = WebState {
+        config: state.clone(),
+        status: status.clone(),
+        config_path: config_path.clone(),
+    };
     let app = Router::new()
         .route("/", get(dashboard))
         .route("/health", get(health))
-        .route("/api/config", get(get_config))
-        .with_state(state);
+        .route("/api/config", get(get_config).post(post_config))
+        .route("/api/status", get(get_status))
+        .with_state(web);
 
     let addr = SocketAddr::from(([0, 0, 0, 0], port));
     let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
@@ -173,20 +233,59 @@ async fn main() {
 }
 
 async fn dashboard() -> Html<&'static str> {
-    Html(r#"<!doctype html><html lang="ru"><head><meta charset="utf-8"><title>Clone Service</title></head>
-<body style="font-family:sans-serif;margin:2rem;max-width:720px">
-<h1>Clone Service — тестовая версия</h1>
-<p>Служба автоклонов (замена ClubFoundry, без облака).</p>
-<ul>
-<li><a href="/health">/health</a> — версия и статус</li>
-<li><a href="/api/config">/api/config</a> — текущий конфиг</li>
-</ul>
-<p>Дашборд и страница настроек — следующий шаг.</p>
+    Html(r#"<!doctype html><html lang="ru"><head><meta charset="utf-8"><title>Clone Service</title>
+<style>body{font-family:sans-serif;margin:2rem;max-width:760px}table{border-collapse:collapse;width:100%}td,th{border:1px solid #ccc;padding:6px;text-align:left}tr:nth-child(even){background:#f7f7f7}.err{color:#b000}label{display:block;margin:.6rem 0 .2rem}input{padding:4px}</style>
+</head><body>
+<h1>Clone Service</h1>
+<p>Статус обновляется автоматически.</p>
+<h2>Статус</h2>
+<div id="status">загрузка…</div>
+<h2>ПК × LUN</h2>
+<table id="pcs"><thead><tr><th>ПК</th><th>Версия</th></tr></thead><tbody></tbody></table>
+<h2>Настройки</h2>
+<form id="cfg">
+<label>Интервал (минуты)<input name="interval_minutes" type="number" min="1"></label>
+<label>Источник (ZVOL)<input name="source_zvol"></label>
+<label>Исключить таргеты (через запятую)<input name="exclude_targets"></label>
+<label><input name="cleanup_enabled" type="checkbox"> Очистка старых версий</label>
+<button type="submit">Сохранить</button> <span id="save-msg"></span>
+</form>
+<script>
+async function refresh(){
+  try{
+    const r=await fetch('/api/status'); const s=await r.json();
+    let html='';
+    if(s.last_cycle) html+=`Последний цикл: <b>${s.last_cycle.snapshot}</b>, ПК: ${s.last_cycle.cloned_pcs}, время: ${new Date(s.last_cycle.at*1000).toLocaleString()}`;
+    else html+='Цикл ещё не выполнялся';
+    if(s.last_error) html+=` <span class="err">Ошибка: ${s.last_error}</span>`;
+    document.getElementById('status').innerHTML=html;
+    const tb=document.querySelector('#pcs tbody'); tb.innerHTML='';
+    (s.pcs||[]).forEach(p=>{ const tr=document.createElement('tr'); tr.innerHTML=`<td>${p.name}</td><td>${p.version||'—'}</td>`; tb.appendChild(tr); });
+  }catch(e){ document.getElementById('status').innerHTML='<span class="err">'+e+'</span>'; }
+}
+async function loadCfg(){
+  const r=await fetch('/api/config'); const c=await r.json();
+  document.querySelector('[name=interval_minutes]').value=c.interval_minutes;
+  document.querySelector('[name=source_zvol]').value=c.source_zvol;
+  document.querySelector('[name=exclude_targets]').value=(c.exclude_targets||[]).join(', ');
+  document.querySelector('[name=cleanup_enabled]').checked=!!c.cleanup_enabled;
+}
+document.getElementById('cfg').addEventListener('submit',async ev=>{
+  ev.preventDefault();
+  const f=ev.target;
+  const body={ interval_minutes:+f.interval_minutes.value, source_zvol:f.source_zvol.value,
+    exclude_targets:f.exclude_targets.value.split(',').map(s=>s.trim()).filter(Boolean),
+    cleanup_enabled:f.cleanup_enabled.checked };
+  const r=await fetch('/api/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+  document.getElementById('save-msg').textContent=r.ok?'сохранено':'ошибка';
+});
+loadCfg(); refresh(); setInterval(refresh,5000);
+</script>
 </body></html>"#)
 }
 
-async fn health(State(state): State<AppState>) -> impl IntoResponse {
-    let c = state.read().await;
+async fn health(State(ws): State<WebState>) -> impl IntoResponse {
+    let c = ws.config.read().await;
     Json(serde_json::json!({
         "version": env!("CARGO_PKG_VERSION"),
         "status": "ok",
@@ -196,10 +295,39 @@ async fn health(State(state): State<AppState>) -> impl IntoResponse {
     }))
 }
 
-async fn get_config(State(state): State<AppState>) -> Json<Config> {
-    let mut c = state.read().await.clone();
+async fn get_config(State(ws): State<WebState>) -> Json<Config> {
+    let mut c = ws.config.read().await.clone();
     if !c.truenas_api_key.is_empty() {
         c.truenas_api_key = "********".to_string();
     }
     Json(c)
+}
+
+/// Apply a config update from the web UI: validate, persist to the config file,
+/// and update the live state so the scheduler picks it up. The API key and port
+/// are preserved (key is secret, port is fixed by the container).
+async fn post_config(
+    State(ws): State<WebState>,
+    Json(mut new): Json<Config>,
+) -> axum::http::StatusCode {
+    let mut cur = ws.config.write().await;
+    if new.truenas_api_key.is_empty() || new.truenas_api_key == "********" {
+        new.truenas_api_key = cur.truenas_api_key.clone();
+    }
+    new.port = cur.port;
+    if let Err(e) = new.validate() {
+        tracing::warn!("config validate failed: {e}");
+        return axum::http::StatusCode::BAD_REQUEST;
+    }
+    if let Err(e) = new.save(&ws.config_path) {
+        tracing::warn!("config save failed: {e}");
+        return axum::http::StatusCode::INTERNAL_SERVER_ERROR;
+    }
+    *cur = new;
+    axum::http::StatusCode::OK
+}
+
+async fn get_status(State(ws): State<WebState>) -> Json<RunStatus> {
+    let s = ws.status.read().await;
+    Json(s.clone())
 }
