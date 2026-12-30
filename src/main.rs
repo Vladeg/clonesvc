@@ -7,7 +7,7 @@ use axum::{
 use clonesvc::config::Config;
 use clonesvc::engine::{
     cleanup_unused, cleanup_unused_clones, discover_pcs, discover_targets, ensure_targets,
-    run_cycle, PcState,
+    run_cycle_online, PcState,
 };
 use clonesvc::truenas::{TrueNasApi, WsTrueNas};
 use std::net::SocketAddr;
@@ -43,6 +43,10 @@ struct PcStatus {
 }
 
 type StatusState = Arc<RwLock<RunStatus>>;
+
+/// Deferred switches: pc name -> pending clone ZVOL path, for online PCs whose
+/// extent switch is postponed until the PC reconnects (ClubFoundry-style).
+type DeferredState = Arc<RwLock<std::collections::HashMap<String, String>>>;
 
 /// Shared state for the web handlers: config, runtime status, config file path.
 #[derive(Clone)]
@@ -114,6 +118,8 @@ async fn main() {
     let st = state.clone();
     let st_status = status.clone();
     let st_notify = notify.clone();
+    let deferred: DeferredState = Arc::new(RwLock::new(std::collections::HashMap::new()));
+    let st_deferred = deferred.clone();
     let host = cfg.truenas_host.clone();
     let key = cfg.truenas_api_key.clone();
 
@@ -210,10 +216,23 @@ async fn main() {
                     !disk.eq_ignore_ascii_case(&source) && is_managed(&t.name)
                 })
                 .collect();
-            match run_cycle(&api, &source, &targets, &snap_name).await {
-                Ok(res) => {
-                    info!("cycle ok: snapshot={} cloned_pcs={}", res.snapshot_name, res.cloned_pcs);
+            let online = api.iscsi_online_targets().await;
+            match run_cycle_online(&api, &source, &targets, &snap_name, &online).await {
+                Ok((switched, deferred)) => {
+                    info!(
+                        "cycle ok: snapshot={} switched={} deferred={}",
+                        snap_name,
+                        switched.len(),
+                        deferred.len()
+                    );
                     write_version(&sp, version);
+                    // record deferred switches (online PCs) for the monitor.
+                    {
+                        let mut d = st_deferred.write().await;
+                        for (pc, clone) in &deferred {
+                            d.insert(pc.clone(), clone.clone());
+                        }
+                    }
                     pc_states.clear();
                     for t in &targets {
                         pc_states.push(PcState { name: t.name.clone(), current_version: Some(snap_name.clone()) });
@@ -223,7 +242,7 @@ async fn main() {
                         let mut s = st_status.write().await;
                         s.last_cycle = Some(CycleInfo {
                             snapshot: snap_name.clone(),
-                            cloned_pcs: res.cloned_pcs,
+                            cloned_pcs: switched.len() + deferred.len(),
                             at: std::time::SystemTime::now()
                                 .duration_since(std::time::UNIX_EPOCH)
                                 .map(|d| d.as_secs())
@@ -260,6 +279,37 @@ async fn main() {
                 _ = tokio::time::sleep(std::time::Duration::from_secs(interval.max(1) as u64 * 60)) => {}
                 _ = &mut notified => {}
             }
+        }
+    });
+
+    // Monitor: apply deferred switches when an online PC disconnects (reboots),
+    // so the running game isn't disturbed; the PC picks up the new clone on boot.
+    let mon_host = cfg.truenas_host.clone();
+    let mon_key = cfg.truenas_api_key.clone();
+    let mon_deferred = deferred.clone();
+    tokio::spawn(async move {
+        let api = WsTrueNas::new(&mon_host, &mon_key);
+        loop {
+            let online = api.iscsi_online_targets().await;
+            let pending: std::collections::HashMap<String, String> = mon_deferred.read().await.clone();
+            if !pending.is_empty() {
+                let targets = discover_targets(&api).await;
+                for (pc, clone) in &pending {
+                    if online.iter().any(|o| o.eq_ignore_ascii_case(pc)) {
+                        continue; // still online — keep deferring
+                    }
+                    if let Some(t) = targets.iter().find(|t| t.name.eq_ignore_ascii_case(pc)) {
+                        match api.extent_update_disk(t.extent_id, &format!("zvol/{clone}")).await {
+                            Ok(_) => {
+                                info!("deferred switch applied for {} on disconnect", pc);
+                                mon_deferred.write().await.remove(pc);
+                            }
+                            Err(e) => tracing::warn!("deferred switch for {} failed: {e}", pc),
+                        }
+                    }
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
         }
     });
 

@@ -45,6 +45,44 @@ pub async fn run_cycle(
     })
 }
 
+/// Online-aware cycle (ClubFoundry-style): prestage a clone for every target, but
+/// switch the extent ONLY for OFFLINE PCs. Online PCs keep their current clone
+/// (the running game isn't disturbed); their switch is deferred until the PC
+/// reconnects. Returns (switched, deferred) PC names.
+pub async fn run_cycle_online(
+    api: &dyn TrueNasApi,
+    source_zvol: &str,
+    targets: &[IscsiTarget],
+    snapshot_name: &str,
+    online: &[String],
+) -> Result<(Vec<String>, Vec<(String, String)>), String> {
+    let existing = api.snapshot_list(source_zvol).await;
+    let snap = match existing.iter().find(|s| s.name == snapshot_name) {
+        Some(s) => s.clone(),
+        None => api.snapshot_create(source_zvol, snapshot_name).await?,
+    };
+    let is_online = |name: &str| online.iter().any(|o| o.eq_ignore_ascii_case(name));
+    let mut switched = Vec::new();
+    let mut deferred: Vec<(String, String)> = Vec::new(); // (pc, pending clone)
+    for t in targets {
+        let ver = snapshot_name.trim_start_matches("snp-");
+        let clone_dst = format!("Games/cln-{}-{}", t.name, ver);
+        if let Err(e) = api.snapshot_clone(&snap.id, &clone_dst).await {
+            tracing::warn!("clone {} failed: {e}", clone_dst);
+            continue;
+        }
+        if is_online(&t.name) {
+            // defer: PC is on its clone (game running); switch later on reconnect.
+            deferred.push((t.name.clone(), clone_dst));
+        } else if let Err(e) = api.extent_update_disk(t.extent_id, &format!("zvol/{clone_dst}")).await {
+            tracing::warn!("extent switch for {} failed: {e}", t.name);
+        } else {
+            switched.push(t.name.clone());
+        }
+    }
+    Ok((switched, deferred))
+}
+
 /// Состояние одного ПК: на каком снапшоте мастера он сейчас.
 #[derive(Debug, Clone)]
 pub struct PcState {
@@ -216,6 +254,25 @@ mod tests {
         let calls = m.calls.lock().unwrap();
         // snapshot_list + snapshot_create, без клонов/переключений
         assert_eq!(calls.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn run_cycle_online_defers_online_switches_offline() {
+        let m = MockTrueNas::default();
+        let targets = two_targets(); // pc1 (extent 10), pc2 (extent 20)
+        let (switched, deferred) =
+            run_cycle_online(&m, "Games/zvolnew", &targets, "snp-t", &["pc1".to_string()])
+                .await
+                .unwrap();
+        // pc1 online -> deferred (extent NOT switched); pc2 offline -> switched.
+        assert_eq!(switched, vec!["pc2".to_string()]);
+        assert_eq!(deferred.len(), 1);
+        assert_eq!(deferred[0].0, "pc1");
+        let calls = m.calls.lock().unwrap();
+        assert!(calls.iter().any(|c| c.contains("extent_update_disk e20")), "pc2 switched");
+        assert!(!calls.iter().any(|c| c.contains("extent_update_disk e10")), "pc1 deferred");
+        // both clones created (prestage)
+        assert!(calls.iter().any(|c| c.contains("snapshot_clone")));
     }
 
     #[tokio::test]
