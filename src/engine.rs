@@ -94,23 +94,20 @@ pub async fn run_cycle(
     })
 }
 
-/// Online-aware cycle: prestage a clone for every target. Online PCs are deferred
-/// (switch postponed until reconnect); offline PCs are switched now. Returns
-/// per-PC state updates (pc -> PcSwitchState) for the caller to merge into the
-/// persistent store.
+/// Cycle: prestage a clone for every target and switch its extent immediately.
+/// Returns per-PC state updates (pc -> PcSwitchState) for the caller to merge into
+/// the persistent store.
 pub async fn run_cycle_online(
     api: &dyn TrueNasApi,
     source_zvol: &str,
     targets: &[IscsiTarget],
     snapshot_name: &str,
-    online: &[String],
 ) -> Result<Vec<(String, PcSwitchState)>, String> {
     let existing = api.snapshot_list(source_zvol).await;
     let snap = match existing.iter().find(|s| s.name == snapshot_name) {
         Some(s) => s.clone(),
         None => api.snapshot_create(source_zvol, snapshot_name).await?,
     };
-    let is_online = |name: &str| online.iter().any(|o| o.eq_ignore_ascii_case(name));
     let mut updates: Vec<(String, PcSwitchState)> = Vec::new();
     for t in targets {
         let ver = snapshot_name.trim_start_matches("snp-");
@@ -119,19 +116,25 @@ pub async fn run_cycle_online(
             tracing::warn!("clone {} failed: {e}", clone_dst);
             continue;
         }
-        let mut st = PcSwitchState {
-            pending_clone: Some(clone_dst.clone()),
-            ..Default::default()
-        };
-        if is_online(&t.name) {
-            st.status = "deferred".to_string();
-        } else if let Err(e) = api.extent_update_disk(t.extent_id, &format!("zvol/{clone_dst}")).await {
+        // Switch the extent immediately. An established iSCSI session survives the
+        // disk swap (verified on the server), so an active game is not interrupted;
+        // the initiator picks up the new clone on its next login/reboot. Sessions
+        // carry no login time and emit no collection_update event, so a reboot
+        // cannot be detected by watching sessions — switching up front sidesteps it.
+        if let Err(e) = api.extent_update_disk(t.extent_id, &format!("zvol/{clone_dst}")).await {
             tracing::warn!("extent switch for {} failed: {e}", t.name);
             continue;
-        } else {
-            st.status = "switched".to_string();
-            st.prev_extent_path = Some(t.extent_disk.clone());
-            st.switched_at = Some(now_secs());
+        }
+        let mut st = PcSwitchState {
+            pending_clone: Some(clone_dst.clone()),
+            prev_extent_path: Some(t.extent_disk.clone()),
+            status: "switched".to_string(),
+            switched_at: Some(now_secs()),
+            ..Default::default()
+        };
+        let extents = api.extent_list().await;
+        if let Some(ext) = extents.iter().find(|e| e.id == t.extent_id) {
+            st.expected_extent_serial = Some(ext.serial.clone());
         }
         updates.push((t.name.clone(), st));
     }
@@ -409,22 +412,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn run_cycle_online_defers_online_switches_offline() {
+    async fn run_cycle_online_switches_every_target_immediately() {
         let m = MockTrueNas::default();
         let targets = two_targets(); // pc1 (extent 10), pc2 (extent 20)
-        let updates = run_cycle_online(&m, "Games/zvolnew", &targets, "snp-t", &["pc1".to_string()])
+        let updates = run_cycle_online(&m, "Games/zvolnew", &targets, "snp-t")
             .await
             .unwrap();
         let map: std::collections::HashMap<String, PcSwitchState> = updates.into_iter().collect();
-        // pc1 online -> deferred (extent NOT switched), pending clone recorded.
-        assert_eq!(map["pc1"].status, "deferred");
-        assert!(map["pc1"].pending_clone.is_some());
-        // pc2 offline -> switched (extent switched, prev path saved).
-        assert_eq!(map["pc2"].status, "switched");
-        assert!(map["pc2"].prev_extent_path.is_some());
+        // Every target is switched immediately (no deferral): extent swapped, prev saved.
+        for pc in ["pc1", "pc2"] {
+            assert_eq!(map[pc].status, "switched", "{pc} switched");
+            assert!(map[pc].pending_clone.is_some());
+            assert!(map[pc].prev_extent_path.is_some());
+        }
         let calls = m.calls.lock().unwrap();
+        assert!(calls.iter().any(|c| c.contains("extent_update_disk e10")), "pc1 switched");
         assert!(calls.iter().any(|c| c.contains("extent_update_disk e20")), "pc2 switched");
-        assert!(!calls.iter().any(|c| c.contains("extent_update_disk e10")), "pc1 deferred");
         assert!(calls.iter().any(|c| c.contains("snapshot_clone")), "clones prestaged");
     }
 
