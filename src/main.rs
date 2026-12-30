@@ -31,6 +31,8 @@ struct RunStatus {
     /// All computers discovered on TrueNAS (targets + initiators), for the
     /// settings checkbox list. Sorted, de-duplicated.
     available_pcs: Vec<String>,
+    /// Epoch seconds of the next scheduled cycle (for the dashboard countdown).
+    next_update_at: Option<u64>,
 }
 
 #[derive(Clone, serde::Serialize)]
@@ -44,6 +46,8 @@ struct CycleInfo {
 struct PcStatus {
     name: String,
     version: Option<String>,
+    /// Epoch seconds the current clone ZVOL was created (dashboard).
+    created_at: Option<u64>,
 }
 
 type StatusState = Arc<RwLock<RunStatus>>;
@@ -162,28 +166,27 @@ async fn main() {
             }
             available.sort();
             {
+                // PC×LUN table from the current targets: the live clone per PC,
+                // its creation time, shown even when a cycle is gated. Query the
+                // clone ZVOL's creation time for the dashboard.
+                let mut pcs_vec = Vec::new();
+                for t in all_targets.iter().filter(|t| {
+                    let disk = t.extent_disk.trim_start_matches("zvol/");
+                    !disk.eq_ignore_ascii_case(&source)
+                }) {
+                    let ds = t.extent_disk.trim_start_matches("zvol/").to_string();
+                    let leaf = ds.rsplit('/').next().unwrap_or("").to_string();
+                    let created = api.dataset_created_at(&ds).await;
+                    pcs_vec.push(PcStatus {
+                        name: t.name.clone(),
+                        version: Some(leaf),
+                        created_at: created,
+                    });
+                }
                 let mut s = st_status.write().await;
                 s.available_pcs = available;
-                // Populate the PC×LUN table from the current targets so it shows
-                // the live clone per PC even when a cycle is gated (master
-                // unchanged). The version is the clone leaf currently attached.
-                s.pcs = all_targets
-                    .iter()
-                    .filter(|t| {
-                        let disk = t.extent_disk.trim_start_matches("zvol/");
-                        !disk.eq_ignore_ascii_case(&source)
-                    })
-                    .map(|t| {
-                        let leaf = t
-                            .extent_disk
-                            .trim_start_matches("zvol/")
-                            .rsplit('/')
-                            .next()
-                            .unwrap_or("")
-                            .to_string();
-                        PcStatus { name: t.name.clone(), version: Some(leaf) }
-                    })
-                    .collect();
+                s.pcs = pcs_vec;
+                s.next_update_at = Some(now_secs() + u64::from(interval.max(1)) * 60);
             }
             // Active-PC detection: only create clones for PCs that
             // have an iSCSI session now or have EVER had one. A spare machine with
@@ -354,7 +357,19 @@ async fn main() {
                     for t in &targets {
                         pc_states.push(PcState { name: t.name.clone(), current_version: Some(snap_name.clone()) });
                     }
-                    // publish runtime status for /api/status.
+                    // publish runtime status for /api/status: the live clone per
+                    // PC (from the extent) and its creation time.
+                    let mut pcs_vec = Vec::new();
+                    for t in targets.iter() {
+                        let ds = t.extent_disk.trim_start_matches("zvol/").to_string();
+                        let leaf = ds.rsplit('/').next().unwrap_or("").to_string();
+                        let created = api.dataset_created_at(&ds).await;
+                        pcs_vec.push(PcStatus {
+                            name: t.name.clone(),
+                            version: Some(leaf),
+                            created_at: created,
+                        });
+                    }
                     {
                         let mut s = st_status.write().await;
                         s.last_cycle = Some(CycleInfo {
@@ -363,10 +378,7 @@ async fn main() {
                             at: now_secs(),
                         });
                         s.last_error = None;
-                        s.pcs = targets
-                            .iter()
-                            .map(|t| PcStatus { name: t.name.clone(), version: Some(snap_name.clone()) })
-                            .collect();
+                        s.pcs = pcs_vec;
                     }
                     if cleanup {
                         // clones first: a snapshot can only be deleted after its
@@ -488,7 +500,7 @@ async fn dashboard() -> Html<&'static str> {
 <h2>Статус</h2>
 <div id="status">загрузка…</div>
 <h2>ПК × LUN</h2>
-<table id="pcs"><thead><tr><th>ПК</th><th>Версия</th></tr></thead><tbody></tbody></table>
+<table id="pcs"><thead><tr><th>ПК</th><th>Клон</th><th>Создан</th><th>До обновления</th></tr></thead><tbody></tbody></table>
 <h2>Настройки</h2>
 <form id="cfg">
 <label>Интервал (минуты)<input name="interval_minutes" type="number" min="1"></label>
@@ -505,6 +517,24 @@ async fn dashboard() -> Html<&'static str> {
 let managedSet=new Set();
 let lastAvail='';
 function sortNames(arr){ return arr.slice().sort((a,b)=>a.localeCompare(b, undefined, { numeric: true })); }
+function fmtAgo(ts){
+  if(!ts) return '—';
+  const d=Math.floor(Date.now()/1000)-ts;
+  if(d<0) return '—';
+  if(d<60) return d+' с назад';
+  if(d<3600) return Math.floor(d/60)+' мин назад';
+  if(d<86400) return Math.floor(d/3600)+' ч '+Math.floor((d%3600)/60)+' мин назад';
+  return Math.floor(d/86400)+' дн назад';
+}
+function fmtUntil(ts){
+  if(!ts) return '—';
+  const d=ts-Math.floor(Date.now()/1000);
+  if(d<=0) return 'скоро';
+  if(d<60) return d+' с';
+  if(d<3600) return Math.floor(d/60)+' мин';
+  if(d<86400) return Math.floor(d/3600)+' ч '+Math.floor((d%3600)/60)+' мин';
+  return Math.floor(d/86400)+' дн '+Math.floor((d%86400)/3600)+' ч';
+}
 function renderPcList(available){
   const box=document.getElementById('pc-list'); box.innerHTML='';
   if(!available.length){ box.textContent='нет обнаруженных ПК'; return; }
@@ -524,10 +554,11 @@ async function refresh(){
     else html+='Цикл ещё не выполнялся';
     if(s.last_error) html+=` <span class="err">Ошибка: ${s.last_error}</span>`;
     if(s.memory_kb) html+=`<br>Память: ${(s.memory_kb/1024).toFixed(1)} МБ`;
+    if(s.next_update_at) html+=`<br>Следующее обновление через: <b>${fmtUntil(s.next_update_at)}</b>`;
     document.getElementById('status').innerHTML=html;
     const pcs=(s.pcs||[]).slice().sort((a,b)=>a.name.localeCompare(b.name, undefined, { numeric: true }));
     const tb=document.querySelector('#pcs tbody'); tb.innerHTML='';
-    pcs.forEach(p=>{ const tr=document.createElement('tr'); tr.innerHTML=`<td>${p.name}</td><td>${p.version||'—'}</td>`; tb.appendChild(tr); });
+    pcs.forEach(p=>{ const tr=document.createElement('tr'); tr.innerHTML=`<td>${p.name}</td><td>${p.version||'—'}</td><td>${fmtAgo(p.created_at)}</td><td>${fmtUntil(s.next_update_at)}</td>`; tb.appendChild(tr); });
     const avail=(s.available_pcs||[]);
     const key=avail.join(',');
     if(key!==lastAvail){ lastAvail=key; renderPcList(avail); }
