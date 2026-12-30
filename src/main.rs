@@ -5,8 +5,10 @@ use axum::{
     Json, Router,
 };
 use clonesvc::config::Config;
-use clonesvc::engine::{cleanup_unused, discover_targets, run_cycle, PcState};
-use clonesvc::truenas::ReqwestTrueNas;
+use clonesvc::engine::{
+    cleanup_unused, discover_pcs, discover_targets, ensure_targets, run_cycle, PcState,
+};
+use clonesvc::truenas::{ReqwestTrueNas, TrueNasApi};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -69,16 +71,39 @@ async fn main() {
                 let c = st.read().await;
                 (c.source_zvol.clone(), c.interval_minutes, c.cleanup_enabled)
             };
-            // discover PCs from existing iSCSI targets (no manual PC list)
             let targets = discover_targets(&api).await;
-            if targets.is_empty() {
-                tracing::warn!("no iSCSI targets discovered; skipping cycle");
+            let pcs = discover_pcs(&api).await;
+            if targets.is_empty() && pcs.is_empty() {
+                tracing::warn!("no iSCSI targets and no initiators; skipping cycle");
                 tokio::time::sleep(std::time::Duration::from_secs(interval.max(1) as u64 * 60)).await;
                 continue;
             }
             let sp = state_path();
             let version = read_version(&sp) + 1;
             let snap_name = format!("snp-{version}");
+            let snap_id = format!("{source}@{snap_name}");
+
+            // ensure master snapshot exists (idempotent)
+            let existing_snaps = api.snapshot_list(&source).await;
+            if !existing_snaps.iter().any(|s| s.name == snap_name) {
+                if let Err(e) = api.snapshot_create(&source, &snap_name).await {
+                    tracing::warn!("snapshot_create failed: {e}");
+                }
+            }
+
+            // auto-create missing iSCSI targets for PCs that have none
+            let existing_names: Vec<String> = targets.iter().map(|t| t.name.clone()).collect();
+            match ensure_targets(&api, &source, &pcs, &existing_names, &snap_id).await {
+                Ok(created) => {
+                    if !created.is_empty() {
+                        info!("ensure_targets created: {}", created.join(", "));
+                    }
+                }
+                Err(e) => tracing::warn!("ensure_targets: {e}"),
+            }
+
+            // run cycle on all targets (re-discover to include newly created)
+            let targets = discover_targets(&api).await;
             match run_cycle(&api, &source, &targets, &snap_name).await {
                 Ok(res) => {
                     info!("cycle ok: snapshot={} cloned_pcs={}", res.snapshot_name, res.cloned_pcs);

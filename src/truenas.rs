@@ -43,6 +43,14 @@ pub struct IscsiTarget {
     pub extent_disk: String,
 }
 
+/// iSCSI initiator group — source of PC list (comment or initiators = PC names).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct IscsiInitiator {
+    pub id: i64,
+    pub initiators: Vec<String>,
+    pub comment: String,
+}
+
 /// Абстракция TrueNAS API — движок (engine) зависит от неё, а не от HTTP.
 /// В тестах подставляется MockTrueNas; в проде — ReqwestTrueNas (следующий stage).
 #[async_trait::async_trait]
@@ -57,6 +65,8 @@ pub trait TrueNasApi: Send + Sync {
     async fn targetextent_create(&self, target: i64, extent: i64, lunid: i64) -> Result<TargetExtent, String>;
     /// list existing iSCSI targets with their current extent (PC discovery)
     async fn iscsi_target_list(&self) -> Vec<IscsiTarget>;
+    /// list iSCSI initiator groups (PC discovery — which PCs exist)
+    async fn iscsi_initiator_list(&self) -> Vec<IscsiInitiator>;
     /// re-point an existing extent's backing ZVOL to a new clone (switch)
     async fn extent_update_disk(&self, extent_id: i64, disk: &str) -> Result<(), String>;
 }
@@ -67,6 +77,7 @@ pub struct MockTrueNas {
     pub calls: std::sync::Mutex<Vec<String>>,
     pub snapshots: std::sync::Mutex<Vec<Snapshot>>,
     pub targets: std::sync::Mutex<Vec<IscsiTarget>>,
+    pub initiators: std::sync::Mutex<Vec<IscsiInitiator>>,
 }
 
 impl MockTrueNas {
@@ -112,6 +123,10 @@ impl TrueNasApi for MockTrueNas {
     async fn iscsi_target_list(&self) -> Vec<IscsiTarget> {
         self.log("iscsi_target_list");
         self.targets.lock().unwrap().clone()
+    }
+    async fn iscsi_initiator_list(&self) -> Vec<IscsiInitiator> {
+        self.log("iscsi_initiator_list");
+        self.initiators.lock().unwrap().clone()
     }
     async fn extent_update_disk(&self, extent_id: i64, disk: &str) -> Result<(), String> {
         self.log(&format!("extent_update_disk e{extent_id} -> {disk}"));
@@ -288,6 +303,29 @@ impl TrueNasApi for ReqwestTrueNas {
             out.push(IscsiTarget { id: tid, name, iqn, extent_id: eid, extent_disk: disk });
         }
         out
+    }
+
+    async fn iscsi_initiator_list(&self) -> Vec<IscsiInitiator> {
+        match self.get("/iscsi/initiator").await {
+            Ok(r) => {
+                let v: Vec<serde_json::Value> = r.json().await.unwrap_or_default();
+                v.iter()
+                    .map(|x| IscsiInitiator {
+                        id: x["id"].as_i64().unwrap_or(0),
+                        initiators: x["initiators"]
+                            .as_array()
+                            .map(|a| {
+                                a.iter()
+                                    .filter_map(|i| i.as_str().map(|s| s.to_string()))
+                                    .collect()
+                            })
+                            .unwrap_or_default(),
+                        comment: x["comment"].as_str().unwrap_or("").to_string(),
+                    })
+                    .collect()
+            }
+            Err(_) => Vec::new(),
+        }
     }
 
     async fn extent_update_disk(&self, extent_id: i64, disk: &str) -> Result<(), String> {

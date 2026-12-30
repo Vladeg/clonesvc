@@ -48,6 +48,49 @@ pub struct PcState {
     pub current_version: Option<String>,
 }
 
+/// Discover PC names from iSCSI initiator groups (comment or initiators).
+pub async fn discover_pcs(api: &dyn TrueNasApi) -> Vec<String> {
+    let groups = api.iscsi_initiator_list().await;
+    let mut pcs = Vec::new();
+    for g in groups {
+        if !g.comment.trim().is_empty() {
+            pcs.push(g.comment.trim().to_string());
+        } else {
+            for i in &g.initiators {
+                pcs.push(i.clone());
+            }
+        }
+    }
+    pcs
+}
+
+/// For each PC that has NO iSCSI target yet, create the full chain:
+/// clone ZVOL -> extent -> target -> targetextent. Skips PCs that already have a target.
+/// `snapshot_id` is the master snapshot to clone from.
+pub async fn ensure_targets(
+    api: &dyn TrueNasApi,
+    _source_zvol: &str,
+    pcs: &[String],
+    existing_target_names: &[String],
+    snapshot_id: &str,
+) -> Result<Vec<String>, String> {
+    let mut created = Vec::new();
+    for pc in pcs {
+        if existing_target_names.iter().any(|t| t.eq_ignore_ascii_case(pc)) {
+            continue;
+        }
+        let clone_dst = format!("Games/cln-{}", pc);
+        api.snapshot_clone(snapshot_id, &clone_dst).await?;
+        let ext = api
+            .extent_create(&format!("ext-{}", pc), &format!("zvol/{clone_dst}"))
+            .await?;
+        let tgt = api.target_create(pc).await?;
+        api.targetextent_create(tgt.id, ext.id, 0).await?;
+        created.push(pc.clone());
+    }
+    Ok(created)
+}
+
 /// Очистка (опциональная, по флагу): удалить снапшоты мастера, которые ни один
 /// ПК не использует сейчас. По умолчанию не вызывается — старые остаются.
 pub async fn cleanup_unused(
@@ -74,7 +117,7 @@ pub async fn cleanup_unused(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::truenas::{MockTrueNas, Snapshot};
+    use crate::truenas::{IscsiInitiator, MockTrueNas, Snapshot};
 
     fn two_targets() -> Vec<IscsiTarget> {
         vec![
@@ -164,5 +207,30 @@ mod tests {
         let found = discover_targets(&m).await;
         assert_eq!(found.len(), 2);
         assert_eq!(found[0].name, "pc1");
+    }
+
+    #[tokio::test]
+    async fn discover_pcs_from_initiators() {
+        let m = MockTrueNas::default();
+        *m.initiators.lock().unwrap() = vec![
+            IscsiInitiator { id: 1, initiators: vec!["b2x24".into()], comment: "B2X24".into() },
+            IscsiInitiator { id: 2, initiators: vec!["b2x23".into()], comment: "B2X23".into() },
+        ];
+        let pcs = discover_pcs(&m).await;
+        assert_eq!(pcs, vec!["B2X24".to_string(), "B2X23".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn ensure_targets_creates_only_for_pcs_without_targets() {
+        let m = MockTrueNas::default();
+        let pcs = vec!["pc1".to_string(), "pc2".to_string()];
+        let existing = vec!["pc1".to_string()]; // pc1 already has a target
+        let created = ensure_targets(&m, "Games/zvolnew", &pcs, &existing, "Games/zvolnew@snp-1")
+            .await
+            .unwrap();
+        assert_eq!(created, vec!["pc2".to_string()]); // only pc2 created
+        let calls = m.calls.lock().unwrap();
+        assert!(calls.iter().any(|c| c.contains("target_create pc2")));
+        assert!(!calls.iter().any(|c| c.contains("target_create pc1"))); // pc1 skipped
     }
 }
