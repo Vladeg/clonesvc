@@ -315,7 +315,22 @@ impl TrueNasApi for ReqwestTrueNas {
 
     async fn extent_create(&self, name: &str, disk: &str) -> Result<Extent, String> {
         let body = serde_json::json!({ "name": name, "type": "DISK", "disk": disk });
-        let res = self.post_json("/iscsi/extent", &body).await?;
+        let res = match self.post_json("/iscsi/extent", &body).await {
+            Ok(r) => r,
+            // idempotent: extent with this name already exists (partial prior run) — reuse it.
+            Err(e) if e.contains("unique") || e.contains("already exists") => {
+                if let Some(ext) = self
+                    .extent_list()
+                    .await
+                    .into_iter()
+                    .find(|e| e.name.eq_ignore_ascii_case(name))
+                {
+                    return Ok(ext);
+                }
+                return Err(e);
+            }
+            Err(e) => return Err(e),
+        };
         let v: serde_json::Value = res.json().await.map_err(|e| e.to_string())?;
         Ok(Extent {
             id: v["id"].as_i64().unwrap_or(0),
@@ -326,12 +341,28 @@ impl TrueNasApi for ReqwestTrueNas {
 
     async fn target_create(&self, name: &str) -> Result<Target, String> {
         // TrueNAS requires the target name in lowercase; "toid" is not accepted.
-        let body = serde_json::json!({ "name": name.to_lowercase() });
-        let res = self.post_json("/iscsi/target", &body).await?;
+        let lname = name.to_lowercase();
+        let body = serde_json::json!({ "name": lname });
+        let res = match self.post_json("/iscsi/target", &body).await {
+            Ok(r) => r,
+            // idempotent: target with this name already exists — reuse it.
+            Err(e) if e.contains("unique") || e.contains("already exists") => {
+                if let Some(t) = self
+                    .iscsi_target_list()
+                    .await
+                    .into_iter()
+                    .find(|t| t.name.eq_ignore_ascii_case(&lname))
+                {
+                    return Ok(Target { id: t.id, name: lname });
+                }
+                return Err(e);
+            }
+            Err(e) => return Err(e),
+        };
         let v: serde_json::Value = res.json().await.map_err(|e| e.to_string())?;
         Ok(Target {
             id: v["id"].as_i64().unwrap_or(0),
-            name: name.to_lowercase(),
+            name: lname,
         })
     }
 
