@@ -1,20 +1,14 @@
 #!/bin/sh
-# Автоматическая установка clonesvc на TrueNAS.
+# Автоматическая установка clonesvc на TrueNAS — схема как у ClubFoundry.
 #
 #   curl -fsSL -o /tmp/install.sh https://raw.githubusercontent.com/Vladeg/clonesvc/main/install.sh
 #   sudo sh /tmp/install.sh
 #
-# (скачать и запустить как файл — так stdin=терминал и запрос ключа работает)
-#
-# Что делает:
-#  - просит API-ключ TrueNAS (или берёт из TRUENAS_API_KEY);
-#  - создаёт ОТДЕЛЬНЫЙ датасет Games/docker под данные Docker (data-root не
-#    пересекается с датасетами Apps -> нет конфликта, как было в первый раз);
-#  - прописывает data-root Docker на этот датасет;
-#  - монтирует датасеты Apps (для веб-морды);
-#  - включает и запускает Docker;
-#  - разворачивает clonesvc (compose + .env) и поднимает контейнеры;
-#  - проверяет health.
+# Схема ClubFoundry:
+#  - data-root Docker = /mnt/.ix-apps/docker (это датасет Apps Games/ix-apps/docker);
+#  - датасет монтируется, Docker использует его как data-root, данные Docker внутри датасета;
+#  - данные Docker и датасеты Apps — один путь, но датасет СМОНТИРОВАН, поэтому Docker
+#    видит свои данные в датасете (конфликта нет, пока датасет смонтирован).
 set -eu
 
 # --- API-ключ: из env или запрос ---
@@ -31,37 +25,33 @@ INTERVAL_MINUTES="${INTERVAL_MINUTES:-360}"
 CLEANUP_ENABLED="${CLEANUP_ENABLED:-false}"
 DIR="${CLONESVC_DIR:-/mnt/Games/clonesvc}"
 
-echo "=== clonesvc install ==="
+echo "=== clonesvc install (ClubFoundry schema) ==="
 
-# --- отдельный датасет под данные Docker (не пересекается с Apps) ---
-if ! zfs list Games/docker >/dev/null 2>&1; then
-    zfs create -p Games/docker
-fi
-zfs set canmount=on Games/docker 2>/dev/null || true
-zfs mount Games/docker 2>/dev/null || true
-mkdir -p /mnt/Games/docker
-
-# --- data-root Docker на отдельный датасет ---
-mkdir -p /etc/docker
-cat > /etc/docker/daemon.json <<EOF
-{
-  "data-root": "/mnt/Games/docker",
-  "exec-opts": ["native.cgroupdriver=cgroupfs"],
-  "iptables": true,
-  "ipv6": true,
-  "storage-driver": "overlay2",
-  "default-address-pools": [{"base": "172.17.0.0/12", "size": 24}]
-}
-EOF
-
-# --- смонтировать датасеты Apps (для веб-морды, best-effort) ---
-for d in Games/ix-apps Games/ix-apps/app_configs Games/ix-apps/app_mounts Games/ix-apps/truenas_catalog; do
+# --- смонтировать датасеты Apps (включая docker = data-root Docker) ---
+for d in Games/ix-apps Games/ix-apps/app_configs Games/ix-apps/app_mounts Games/ix-apps/docker Games/ix-apps/truenas_catalog; do
     zfs mount "$d" 2>/dev/null || true
 done
 
+# --- data-root Docker = /mnt/.ix-apps/docker (как у ClubFoundry) ---
+mkdir -p /etc/docker
+cat > /etc/docker/daemon.json <<'EOF'
+{
+  "data-root": "/mnt/.ix-apps/docker",
+  "exec-opts": ["native.cgroupdriver=cgroupfs"],
+  "iptables": true,
+  "ipv6": true,
+  "default-network-opts": {"bridge": {"com.docker.network.enable_ipv6": "true"}},
+  "storage-driver": "overlay2",
+  "fixed-cidr-v6": "fdd0::/64",
+  "default-address-pools": [{"base": "172.17.0.0/12", "size": 24}, {"base": "fdd0::/48", "size": 64}],
+  "registry-mirrors": [],
+  "insecure-registries": []
+}
+EOF
+
 # --- включить и запустить Docker ---
 systemctl enable --now docker docker.socket 2>/dev/null || systemctl enable --now docker
-sleep 3
+sleep 4
 systemctl is-active --quiet docker || { echo "Docker не поднялся"; journalctl -xeu docker.service --no-pager | tail -20; exit 1; }
 
 # --- развернуть clonesvc ---
