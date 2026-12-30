@@ -1,0 +1,16 @@
+services:
+  clonesvc:
+    image: ghcr.io/OWNER/clonesvc:0.1.0
+    build: .
+    ports:
+      - "3000:3000"
+    environment:
+      SOURCE_ZVOL: Games/zvolnew
+      INTERVAL_MINUTES: "360"
+      TRUENAS_HOST: http://localhost
+    volumes:
+      - clonesvc-data:/app/data
+    restart: unless-stopped
+
+volumes:
+  clonesvc-data:
