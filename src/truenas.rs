@@ -462,8 +462,12 @@ impl TrueNasApi for ReqwestTrueNas {
 
     async fn dataset_delete(&self, name: &str) -> Result<(), String> {
         let encoded = name.replace('/', "%2F");
-        self.delete(&format!("/pool/dataset/id/{}", encoded)).await?;
-        Ok(())
+        match self.delete(&format!("/pool/dataset/id/{}", encoded)).await {
+            Ok(_) => Ok(()),
+            // idempotent: already gone — treat as success.
+            Err(e) if e.contains("does not exist") || e.contains("not found") => Ok(()),
+            Err(e) => Err(e),
+        }
     }
 
     async fn extent_update_disk(&self, extent_id: i64, disk: &str) -> Result<(), String> {

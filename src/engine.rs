@@ -146,9 +146,13 @@ pub async fn cleanup_unused_clones(
             continue;
         }
         // ... and anything an extent still references.
-        if !used.contains(c) {
-            api.dataset_delete(c).await?;
-            deleted.push(c.clone());
+        if used.contains(c) {
+            continue;
+        }
+        // one failed delete must not stop the rest of the cleanup.
+        match api.dataset_delete(c).await {
+            Ok(_) => deleted.push(c.clone()),
+            Err(e) => tracing::warn!("delete clone {} failed: {e}", c),
         }
     }
     Ok(deleted)
