@@ -28,7 +28,7 @@ if [ -z "$API_KEY" ]; then
 fi
 [ -n "$API_KEY" ] || { echo "API key пустой"; exit 1; }
 
-echo "=== clonesvc install (ClubFoundry schema) ==="
+echo "=== clonesvc install ==="
 
 # --- смонтировать датасеты Apps (включая docker = data-root Docker) ---
 for d in Games/ix-apps Games/ix-apps/app_configs Games/ix-apps/app_mounts Games/ix-apps/docker Games/ix-apps/truenas_catalog; do
