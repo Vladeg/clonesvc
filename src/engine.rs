@@ -114,10 +114,16 @@ pub async fn cleanup_unused(
         // only auto snapshots (snp-*) are candidates; manual ones are kept.
         .filter(|name| name.starts_with("snp-") && !used.contains(name))
         .collect();
+    // one failed delete (e.g. snapshot still has dependent clones) must not
+    // stop the rest of the cleanup.
+    let mut deleted = Vec::new();
     for name in &to_delete {
-        api.snapshot_delete(&format!("{dataset}@{name}")).await?;
+        match api.snapshot_delete(&format!("{dataset}@{name}")).await {
+            Ok(_) => deleted.push(name.clone()),
+            Err(e) => tracing::warn!("delete snapshot {} failed: {e}", name),
+        }
     }
-    Ok(to_delete)
+    Ok(deleted)
 }
 
 /// Delete clone ZVOLs that no iSCSI extent references anymore (PC switched to a

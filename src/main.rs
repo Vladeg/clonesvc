@@ -227,13 +227,15 @@ async fn main() {
                             .collect();
                     }
                     if cleanup {
-                        match cleanup_unused(&api, &source, &pc_states).await {
-                            Ok(del) => info!("cleanup snapshots: deleted {} old", del.len()),
-                            Err(e) => tracing::warn!("cleanup snapshots failed: {e}"),
-                        }
+                        // clones first: a snapshot can only be deleted after its
+                        // dependent clones are gone.
                         match cleanup_unused_clones(&api, "Games/cln-", &version.to_string()).await {
                             Ok(del) => info!("cleanup clones: deleted {} unused", del.len()),
                             Err(e) => tracing::warn!("cleanup clones failed: {e}"),
+                        }
+                        match cleanup_unused(&api, &source, &pc_states).await {
+                            Ok(del) => info!("cleanup snapshots: deleted {} old", del.len()),
+                            Err(e) => tracing::warn!("cleanup snapshots failed: {e}"),
                         }
                     }
                 }
