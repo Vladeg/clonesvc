@@ -91,8 +91,9 @@ pub async fn ensure_targets(
     Ok(created)
 }
 
-/// Очистка (опциональная, по флагу): удалить снапшоты мастера, которые ни один
-/// ПК не использует сейчас. По умолчанию не вызывается — старые остаются.
+/// Очистка (опциональная, по флагу): удалить СТАРЫЕ АВТОМАТИЧЕСКИЕ снапшоты
+/// мастера (`snp-*`), которые ни один ПК не использует сейчас. Ручные снапшоты
+/// (с любым другим именем — `B2X9` и т.п.) НЕ трогаются.
 pub async fn cleanup_unused(
     api: &dyn TrueNasApi,
     dataset: &str,
@@ -106,7 +107,8 @@ pub async fn cleanup_unused(
     let to_delete: Vec<String> = all
         .iter()
         .map(|s| s.name.clone())
-        .filter(|name| !used.contains(name))
+        // only auto snapshots (snp-*) are candidates; manual ones are kept.
+        .filter(|name| name.starts_with("snp-") && !used.contains(name))
         .collect();
     for name in &to_delete {
         api.snapshot_delete(name).await?;
@@ -203,6 +205,24 @@ mod tests {
         let calls = m.calls.lock().unwrap();
         assert!(calls.iter().any(|c| c == "snapshot_delete snp-1"));
         assert!(calls.iter().any(|c| c == "snapshot_delete snp-3"));
+        assert!(!calls.iter().any(|c| c == "snapshot_delete snp-2"));
+    }
+
+    #[tokio::test]
+    async fn cleanup_keeps_manual_snapshots() {
+        let m = MockTrueNas::default();
+        *m.snapshots.lock().unwrap() = vec![
+            Snapshot { id: "s1".into(), name: "snp-1".into() },
+            Snapshot { id: "s2".into(), name: "snp-2".into() },
+            Snapshot { id: "m1".into(), name: "B2X9".into() },
+            Snapshot { id: "m2".into(), name: "B2X23".into() },
+        ];
+        let states = vec![PcState { name: "pc1".into(), current_version: Some("snp-2".into()) }];
+        let deleted = cleanup_unused(&m, "Games/zvolnew", &states).await.unwrap();
+        // only old auto snp-1 removed; manual B2X* untouched, current snp-2 kept.
+        assert_eq!(deleted, vec!["snp-1".to_string()]);
+        let calls = m.calls.lock().unwrap();
+        assert!(!calls.iter().any(|c| c.contains("B2X")));
         assert!(!calls.iter().any(|c| c == "snapshot_delete snp-2"));
     }
 
