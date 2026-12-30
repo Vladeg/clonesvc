@@ -228,6 +228,7 @@ async fn main() {
                     d.remove(name);
                 }
                 save_switch_state(&switch_state_path(), &d);
+                info!("dropped inactive PCs from switch store: {}", inactive.join(", "));
             }
             if targets.is_empty() && pcs.is_empty() {
                 tracing::warn!("no iSCSI targets and no initiators; skipping cycle");
