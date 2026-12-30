@@ -17,6 +17,10 @@ pub struct PcSwitchState {
     pub status: String,
     #[serde(default)]
     pub switched_at: Option<u64>,
+    /// Expected extent serial of the new clone, recorded at switch time. VERIFY
+    /// checks the extent still has this serial (identity), ClubFoundry-style.
+    #[serde(default)]
+    pub expected_extent_serial: Option<String>,
 }
 
 pub fn switch_state_path() -> PathBuf {
@@ -146,6 +150,7 @@ pub async fn manage_switches(
     targets: &[IscsiTarget],
     now: u64,
 ) -> Vec<String> {
+    let mut extents = api.extent_list().await;
     let is_online = |name: &str| online.iter().any(|o| o.eq_ignore_ascii_case(name));
     let mut changed = Vec::new();
     for (pc, state) in store.iter_mut() {
@@ -161,6 +166,11 @@ pub async fn manage_switches(
                                 state.prev_extent_path = Some(prev);
                                 state.status = "switched".to_string();
                                 state.switched_at = Some(now);
+                                // re-query to record the new clone's extent serial (identity).
+                                extents = api.extent_list().await;
+                                if let Some(ext) = extents.iter().find(|e| e.id == t.extent_id) {
+                                    state.expected_extent_serial = Some(ext.serial.clone());
+                                }
                                 changed.push(pc.clone());
                             }
                             Err(e) => tracing::warn!("deferred switch for {} failed: {e}", pc),
@@ -170,19 +180,38 @@ pub async fn manage_switches(
             }
             "switched" => {
                 if online_pc {
-                    // VERIFY: PC reconnected onto the new clone -> clean the old clone.
-                    if let Some(prev) = state.prev_extent_path.clone() {
-                        let old_clone = prev.trim_start_matches("zvol/");
-                        match api.dataset_delete(&old_clone).await {
-                            Ok(_) => info!("verified {}: cleaned old clone {}", pc, old_clone),
-                            Err(e) => tracing::warn!("cleanup old clone for {} failed: {e}", pc),
+                    // VERIFY (ClubFoundry-style): the extent must point at the new clone
+                    // (disk path) AND carry the recorded serial identity.
+                    let (pending, expected_serial) = (state.pending_clone.clone(), state.expected_extent_serial.clone());
+                    let verified = target
+                        .and_then(|t| extents.iter().find(|e| e.id == t.extent_id))
+                        .map_or(false, |e| {
+                            let disk_ok = pending
+                                .as_deref()
+                                .map_or(false, |c| e.disk.trim_start_matches("zvol/") == c);
+                            let serial_ok = match (&expected_serial, e.serial.as_str()) {
+                                (Some(exp), s) if !s.is_empty() => exp == s,
+                                _ => true,
+                            };
+                            disk_ok && serial_ok
+                        });
+                    if verified {
+                        if let Some(prev) = state.prev_extent_path.clone() {
+                            let old_clone = prev.trim_start_matches("zvol/");
+                            match api.dataset_delete(&old_clone).await {
+                                Ok(_) => info!("verified {}: cleaned old clone {}", pc, old_clone),
+                                Err(e) => tracing::warn!("cleanup old clone for {} failed: {e}", pc),
+                            }
                         }
+                        state.status = "in_sync".to_string();
+                        state.pending_clone = None;
+                        state.prev_extent_path = None;
+                        state.expected_extent_serial = None;
+                        state.switched_at = None;
+                        changed.push(pc.clone());
+                    } else {
+                        tracing::warn!("verify for {} pending (extent disk/serial mismatch)", pc);
                     }
-                    state.status = "in_sync".to_string();
-                    state.pending_clone = None;
-                    state.prev_extent_path = None;
-                    state.switched_at = None;
-                    changed.push(pc.clone());
                 } else if let Some(at) = state.switched_at {
                     // ROLLBACK on timeout: switched but PC never reconnected (24h).
                     if now.saturating_sub(at) > 24 * 3600 {
@@ -423,7 +452,15 @@ mod tests {
     #[tokio::test]
     async fn manage_switches_verify_cleans_old_clone() {
         let m = MockTrueNas::default();
-        let targets = two_targets();
+        let targets = two_targets(); // pc1 extent_id 10
+        // extent points at the new clone with the recorded serial identity.
+        *m.extents.lock().unwrap() = vec![Extent {
+            id: 10,
+            name: "e10".into(),
+            disk: "zvol/Games/cln-pc1-2".into(),
+            serial: "ser1".into(),
+            naa: String::new(),
+        }];
         let mut store = std::collections::HashMap::new();
         store.insert(
             "pc1".to_string(),
@@ -432,14 +469,45 @@ mod tests {
                 prev_extent_path: Some("zvol/Games/cln-pc1-1".into()),
                 status: "switched".into(),
                 switched_at: Some(now_secs()),
+                expected_extent_serial: Some("ser1".into()),
             },
         );
-        // pc1 online -> VERIFY: clean old clone, mark in_sync.
+        // pc1 online + extent disk/serial match -> VERIFY passes: clean old clone, in_sync.
         manage_switches(&m, &mut store, &["pc1".to_string()], &targets, now_secs()).await;
         assert_eq!(store["pc1"].status, "in_sync");
         assert!(store["pc1"].prev_extent_path.is_none());
         let calls = m.calls.lock().unwrap();
         assert!(calls.iter().any(|c| c == "dataset_delete Games/cln-pc1-1"), "old clone cleaned");
+    }
+
+    #[tokio::test]
+    async fn manage_switches_verify_fails_on_serial_mismatch() {
+        let m = MockTrueNas::default();
+        let targets = two_targets();
+        // extent still on the OLD clone (switch didn't take effect) -> verify fails.
+        *m.extents.lock().unwrap() = vec![Extent {
+            id: 10,
+            name: "e10".into(),
+            disk: "zvol/Games/cln-pc1-1".into(),
+            serial: "oldser".into(),
+            naa: String::new(),
+        }];
+        let mut store = std::collections::HashMap::new();
+        store.insert(
+            "pc1".to_string(),
+            PcSwitchState {
+                pending_clone: Some("Games/cln-pc1-2".into()),
+                prev_extent_path: Some("zvol/Games/cln-pc1-0".into()),
+                status: "switched".into(),
+                switched_at: Some(now_secs()),
+                expected_extent_serial: Some("ser1".into()),
+            },
+        );
+        manage_switches(&m, &mut store, &["pc1".to_string()], &targets, now_secs()).await;
+        // not verified -> stays switched, old clone NOT cleaned.
+        assert_eq!(store["pc1"].status, "switched");
+        let calls = m.calls.lock().unwrap();
+        assert!(!calls.iter().any(|c| c.contains("dataset_delete")), "old clone kept (not verified)");
     }
 
     #[tokio::test]
@@ -535,8 +603,8 @@ mod tests {
             "Games/cln-pc2-1".to_string(),
         ];
         *m.extents.lock().unwrap() = vec![
-            Extent { id: 1, name: "e1".into(), disk: "zvol/Games/cln-pc1-2".into() },
-            Extent { id: 2, name: "e2".into(), disk: "zvol/Games/cln-pc2-1".into() },
+            Extent { id: 1, name: "e1".into(), disk: "zvol/Games/cln-pc1-2".into(), serial: String::new(), naa: String::new() },
+            Extent { id: 2, name: "e2".into(), disk: "zvol/Games/cln-pc2-1".into(), serial: String::new(), naa: String::new() },
         ];
         let deleted = cleanup_unused_clones(&m, "Games/cln-", "2").await.unwrap();
         // cln-pc1-1 orphaned (extent points at pc1-2) -> deleted.

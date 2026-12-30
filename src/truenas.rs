@@ -17,6 +17,10 @@ pub struct Extent {
     pub id: i64,
     pub name: String,
     pub disk: String,
+    /// ZVOL identity — unique per clone; used by VERIFY to confirm the extent
+    /// points at the expected new clone (ClubFoundry tracks serial/naa).
+    pub serial: String,
+    pub naa: String,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -121,7 +125,7 @@ impl TrueNasApi for MockTrueNas {
     }
     async fn extent_create(&self, name: &str, disk: &str) -> Result<Extent, String> {
         self.log(&format!("extent_create {name} {disk}"));
-        Ok(Extent { id: 1, name: name.to_string(), disk: disk.to_string() })
+        Ok(Extent { id: 1, name: name.to_string(), disk: disk.to_string(), serial: String::new(), naa: String::new() })
     }
     async fn target_create(&self, name: &str) -> Result<Target, String> {
         self.log(&format!("target_create {name}"));
@@ -365,6 +369,8 @@ impl TrueNasApi for ReqwestTrueNas {
             id: v["id"].as_i64().unwrap_or(0),
             name: name.to_string(),
             disk: disk.to_string(),
+            serial: v["serial"].as_str().unwrap_or("").to_string(),
+            naa: v["naa"].as_str().unwrap_or("").to_string(),
         })
     }
 
@@ -492,6 +498,8 @@ impl TrueNasApi for ReqwestTrueNas {
                         id: e["id"].as_i64().unwrap_or(0),
                         name: e["name"].as_str().unwrap_or("").to_string(),
                         disk: e["disk"].as_str().unwrap_or("").to_string(),
+                        serial: e["serial"].as_str().unwrap_or("").to_string(),
+                        naa: e["naa"].as_str().unwrap_or("").to_string(),
                     })
                     .collect()
             }
@@ -681,6 +689,8 @@ impl TrueNasApi for WsTrueNas {
                 id: v["id"].as_i64().unwrap_or(0),
                 name: name.to_string(),
                 disk: disk.to_string(),
+                serial: v["serial"].as_str().unwrap_or("").to_string(),
+                naa: v["naa"].as_str().unwrap_or("").to_string(),
             }),
             Err(e) if e.contains("unique") || e.contains("already exists") => {
                 if let Some(ext) = self.extent_list().await.into_iter().find(|e| e.name.eq_ignore_ascii_case(name)) {
@@ -775,6 +785,8 @@ impl TrueNasApi for WsTrueNas {
                 id: e["id"].as_i64().unwrap_or(0),
                 name: e["name"].as_str().unwrap_or("").to_string(),
                 disk: e["disk"].as_str().unwrap_or("").to_string(),
+                serial: e["serial"].as_str().unwrap_or("").to_string(),
+                naa: e["naa"].as_str().unwrap_or("").to_string(),
             })
             .collect()
     }
