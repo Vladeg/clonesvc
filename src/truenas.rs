@@ -306,10 +306,10 @@ impl TrueNasApi for ReqwestTrueNas {
     }
 
     async fn snapshot_delete(&self, name: &str) -> Result<(), String> {
-        // TrueNAS identifies a snapshot by its full path "dataset@snap"; the
-        // caller passes that. Encode the "/" so the path is a single segment.
+        // TrueNAS identifies a snapshot by its full path "dataset@snap" via the
+        // /pool/snapshot/id/{id} route; encode the "/" so it is one segment.
         let encoded = name.replace('/', "%2F");
-        self.delete(&format!("/pool/snapshot/{}", encoded)).await?;
+        self.delete(&format!("/pool/snapshot/id/{}", encoded)).await?;
         Ok(())
     }
 
@@ -436,7 +436,7 @@ impl TrueNasApi for ReqwestTrueNas {
 
     async fn extent_update_disk(&self, extent_id: i64, disk: &str) -> Result<(), String> {
         let body = serde_json::json!({ "disk": disk });
-        self.put_json(&format!("/iscsi/extent/{extent_id}"), &body).await?;
+        self.put_json(&format!("/iscsi/extent/id/{extent_id}"), &body).await?;
         Ok(())
     }
 }
