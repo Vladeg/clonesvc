@@ -14,14 +14,17 @@ pub struct Config {
     pub truenas_host: String,
     pub truenas_api_key: String,
     pub port: u16,
+    #[serde(default)]
     pub pcs: Vec<Pc>,
     pub auto_update: bool,
+    #[serde(default)]
     pub update_window: Option<String>,
     /// Автоматически удалять старые снапшоты/клоны, которые ни один ПК не использует.
     /// По умолчанию выключено — старые_objects остаются, пока не удалены вручную.
     pub cleanup_enabled: bool,
     /// ПК, которые служба обслуживает (создаёт таргеты/клоны). Пустой список =
     /// обслуживать все обнаруженные (кроме эталона). Заполняется галочками в веб-морде.
+    #[serde(default)]
     pub managed_pcs: Vec<String>,
 }
 
@@ -43,35 +46,49 @@ impl Default for Config {
 }
 
 impl Config {
-    /// Загрузка: если файл есть — он источник истины; если нет — дефолты из env.
-    /// API-ключ всегда из env (секрет, в файл не пишется).
+    /// Загрузка: если файл есть и валиден — он источник истины; если нет или не
+    /// парсится — дефолты из env. API-ключ всегда из env (секрет, в файл не пишется).
     pub fn load(path: &Path) -> Result<Self, String> {
-        let mut cfg = if path.exists() {
-            let data = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
-            serde_json::from_str::<Config>(&data).map_err(|e| e.to_string())?
+        let mut cfg;
+        let mut from_file = false;
+        if path.exists() {
+            let parsed = std::fs::read_to_string(path)
+                .map_err(|e| e.to_string())
+                .and_then(|d| serde_json::from_str::<Config>(&d).map_err(|e| e.to_string()));
+            match parsed {
+                Ok(c) => {
+                    cfg = c;
+                    from_file = true;
+                }
+                Err(e) => {
+                    tracing::warn!("config parse failed: {e}; using defaults + env");
+                    cfg = Config::default();
+                }
+            }
         } else {
-            let mut c = Config::default();
+            cfg = Config::default();
+        }
+        if !from_file {
             if let Ok(v) = std::env::var("SOURCE_ZVOL") {
-                c.source_zvol = v;
+                cfg.source_zvol = v;
             }
             if let Ok(v) = std::env::var("TRUENAS_HOST") {
-                c.truenas_host = v;
+                cfg.truenas_host = v;
             }
             if let Ok(v) = std::env::var("PORT") {
                 if let Ok(p) = v.parse() {
-                    c.port = p;
+                    cfg.port = p;
                 }
             }
             if let Ok(v) = std::env::var("INTERVAL_MINUTES") {
                 if let Ok(i) = v.parse() {
-                    c.interval_minutes = i;
+                    cfg.interval_minutes = i;
                 }
             }
             if let Ok(v) = std::env::var("CLEANUP_ENABLED") {
-                c.cleanup_enabled = v.eq_ignore_ascii_case("true") || v == "1";
+                cfg.cleanup_enabled = v.eq_ignore_ascii_case("true") || v == "1";
             }
-            c
-        };
+        }
         if let Ok(v) = std::env::var("TRUENAS_API_KEY") {
             cfg.truenas_api_key = v;
         }
