@@ -79,6 +79,9 @@ pub trait TrueNasApi: Send + Sync {
     async fn iscsi_session_ips(&self) -> Vec<(String, String)>;
     /// list dataset names under a prefix (e.g. "Games/cln-") — for clone cleanup
     async fn dataset_list(&self, prefix: &str) -> Vec<String>;
+    /// used-bytes of a dataset/zvol (ClubFoundry source-change gate signal).
+    /// `None` when unavailable — callers must fail OPEN (treat as changed).
+    async fn dataset_used_bytes(&self, dataset: &str) -> Option<u64>;
     /// list iSCSI extents (id, name, disk) — which clones are in use
     async fn extent_list(&self) -> Vec<Extent>;
     /// delete a dataset (ZVOL clone) by name
@@ -98,6 +101,7 @@ pub struct MockTrueNas {
     pub extents: std::sync::Mutex<Vec<Extent>>,
     pub online: std::sync::Mutex<Vec<String>>,
     pub session_ips: std::sync::Mutex<Vec<(String, String)>>,
+    pub used_bytes: std::sync::Mutex<Option<u64>>,
 }
 
 impl MockTrueNas {
@@ -160,6 +164,10 @@ impl TrueNasApi for MockTrueNas {
         self.log("dataset_list");
         self.datasets.lock().unwrap().clone()
     }
+    async fn dataset_used_bytes(&self, _dataset: &str) -> Option<u64> {
+        self.log("dataset_used_bytes");
+        *self.used_bytes.lock().unwrap()
+    }
     async fn extent_list(&self) -> Vec<Extent> {
         self.log("extent_list");
         self.extents.lock().unwrap().clone()
@@ -196,6 +204,32 @@ fn collect_dataset_names(v: &serde_json::Value, prefix: &str, out: &mut Vec<Stri
             }
         }
     }
+}
+
+/// Find a dataset by id/name in a `/pool/dataset` tree and return its
+/// `usedbydataset` byte count. `None` when absent or unparsable (callers fail
+/// open — treat unknown as "changed").
+fn find_used_bytes(v: &serde_json::Value, dataset: &str) -> Option<u64> {
+    if let Some(arr) = v.as_array() {
+        for item in arr {
+            let id = item["id"].as_str().or_else(|| item["name"].as_str()).unwrap_or("");
+            if id.eq_ignore_ascii_case(dataset) {
+                if let Some(n) = item["usedbydataset"]["parsed"].as_u64() {
+                    return Some(n);
+                }
+                if let Some(n) = item["used"]["parsed"].as_u64() {
+                    return Some(n);
+                }
+                return None;
+            }
+            if let Some(children) = item["children"].as_array() {
+                if let Some(n) = find_used_bytes(&serde_json::Value::Array(children.clone()), dataset) {
+                    return Some(n);
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Target names from iSCSI session entries: prefer `target_alias`, else the
@@ -524,6 +558,16 @@ impl TrueNasApi for ReqwestTrueNas {
                 out
             }
             Err(_) => Vec::new(),
+        }
+    }
+
+    async fn dataset_used_bytes(&self, dataset: &str) -> Option<u64> {
+        match self.get("/pool/dataset").await {
+            Ok(r) => {
+                let v: serde_json::Value = r.json().await.unwrap_or_default();
+                find_used_bytes(&v, dataset)
+            }
+            Err(_) => None,
         }
     }
 
@@ -882,6 +926,14 @@ impl TrueNasApi for WsTrueNas {
         rows.iter()
             .filter_map(|d| d["id"].as_str().or_else(|| d["name"].as_str()).map(|s| s.to_string()))
             .collect()
+    }
+
+    async fn dataset_used_bytes(&self, dataset: &str) -> Option<u64> {
+        let filters = serde_json::json!([["id", "=", dataset]]);
+        let rows = self.query("pool.dataset.query", filters).await;
+        rows.first().and_then(|d| {
+            d["usedbydataset"]["parsed"].as_u64().or_else(|| d["used"]["parsed"].as_u64())
+        })
     }
 
     async fn extent_list(&self) -> Vec<Extent> {

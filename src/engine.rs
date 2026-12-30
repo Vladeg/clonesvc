@@ -67,6 +67,28 @@ pub fn save_pc_ips(path: &Path, map: &HashMap<String, String>) {
     let _ = std::fs::write(path, serde_json::to_string_pretty(map).unwrap_or_default());
 }
 
+/// ClubFoundry source-change gate: last-seen used-bytes of the master zvol.
+/// Stored so a cycle can skip minting an identical version when the master did
+/// not change. `None` (first run / unreadable) => fail OPEN (treat as changed).
+pub fn source_signal_path() -> PathBuf {
+    std::env::var("SOURCE_SIGNAL_PATH")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| "/app/data/source_signal.json".into())
+}
+
+pub fn load_source_signal(path: &Path) -> Option<u64> {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<u64>(&s).ok())
+}
+
+pub fn save_source_signal(path: &Path, v: u64) {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(path, serde_json::to_string(&v).unwrap_or_default());
+}
+
 /// Liveness of the given PCs via ICMP (ClubFoundry host-liveness), replacing the
 /// unreliable iSCSI-session presence check. Harvests each PC's IP from active
 /// sessions into the persisted map, then pings concurrently. Returns the subset

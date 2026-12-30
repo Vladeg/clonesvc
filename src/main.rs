@@ -7,8 +7,9 @@ use axum::{
 use clonesvc::config::Config;
 use clonesvc::engine::{
     cleanup_unused, cleanup_unused_clones, discover_pcs, discover_targets, ensure_targets,
-    load_switch_state, manage_switches, now_secs, online_via_ping, pc_ips_path, run_cycle_online,
-    save_switch_state, switch_state_path, PcState, PcSwitchState,
+    load_source_signal, load_switch_state, manage_switches, now_secs, online_via_ping, pc_ips_path,
+    run_cycle_online, save_source_signal, save_switch_state, source_signal_path, switch_state_path,
+    PcState, PcSwitchState,
 };
 use clonesvc::truenas::{TrueNasApi, WsTrueNas};
 use std::net::SocketAddr;
@@ -182,6 +183,25 @@ async fn main() {
                 }
                 continue;
             }
+            // Source-change gate (ClubFoundry): skip minting an identical version
+            // when the master zvol did not change since the last cycle, so we do
+            // not churn no-op switches. Fail OPEN: an unknown signal (first run /
+            // API error) is treated as "changed" so a real update is never skipped.
+            let signal_path = source_signal_path();
+            let current_used = api.dataset_used_bytes(&source).await;
+            if let (Some(cur), Some(last)) = (current_used, load_source_signal(&signal_path)) {
+                if cur == last {
+                    info!("source-change gate: master unchanged ({} bytes), skipping cycle", cur);
+                    let notified = st_notify.notified();
+                    tokio::pin!(notified);
+                    tokio::select! {
+                        _ = tokio::time::sleep(std::time::Duration::from_secs(interval.max(1) as u64 * 60)) => {}
+                        _ = &mut notified => {}
+                    }
+                    continue;
+                }
+            }
+
             let sp = state_path();
             let version = read_version(&sp) + 1;
             let snap_name = format!("snp-{version}");
@@ -231,6 +251,11 @@ async fn main() {
                         snap_name, switched, deferred
                     );
                     write_version(&sp, version);
+                    // record the master's used-bytes so the next cycle's
+                    // source-change gate can detect a no-op master.
+                    if let Some(cur) = current_used {
+                        save_source_signal(&signal_path, cur);
+                    }
                     // merge per-PC switch states into the persistent store.
                     {
                         let mut d = st_deferred.write().await;
@@ -295,12 +320,13 @@ async fn main() {
         let sp = switch_state_path();
         info!("switch monitor started");
         loop {
-            // Event-driven trigger (ClubFoundry-style): wake on a TrueNAS
-            // collection_update event, or after 30s as a fallback so a missed
-            // event doesn't stall the switch.
+            // Wake on a TrueNAS collection_update event, or after 5s as a
+            // fallback. The fallback cadence must be shorter than a reboot
+            // window (~20-60s) so a fast reboot is still caught by the ICMP
+            // liveness probe; sessions carry no event and no login time.
             tokio::select! {
                 _ = api.wait_event() => {}
-                _ = tokio::time::sleep(std::time::Duration::from_secs(30)) => {}
+                _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => {}
             }
             let snapshot: std::collections::HashMap<String, PcSwitchState> = mon_deferred.read().await.clone();
             if !snapshot.is_empty() {
