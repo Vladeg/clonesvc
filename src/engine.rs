@@ -1,5 +1,50 @@
 use crate::truenas::{IscsiTarget, TrueNasApi};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use tracing::info;
+
+/// Per-PC switch state, persisted across restarts (ClubFoundry-style state
+/// machine). `status`: "" (idle), "deferred" (online, switch postponed),
+/// "switched" (extent re-pointed, awaiting verify), "in_sync" (verified).
+#[derive(Serialize, Deserialize, Clone, Default)]
+pub struct PcSwitchState {
+    #[serde(default)]
+    pub pending_clone: Option<String>,
+    #[serde(default)]
+    pub prev_extent_path: Option<String>,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub switched_at: Option<u64>,
+}
+
+pub fn switch_state_path() -> PathBuf {
+    std::env::var("SWITCH_STATE_PATH")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| "/app/data/switch_state.json".into())
+}
+
+pub fn load_switch_state(path: &Path) -> HashMap<String, PcSwitchState> {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<HashMap<String, PcSwitchState>>(&s).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_switch_state(path: &Path, map: &HashMap<String, PcSwitchState>) {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(path, serde_json::to_string_pretty(map).unwrap_or_default());
+}
+
+pub fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
 
 #[derive(Debug, PartialEq)]
 pub struct CycleResult {
@@ -45,25 +90,24 @@ pub async fn run_cycle(
     })
 }
 
-/// Online-aware cycle (ClubFoundry-style): prestage a clone for every target, but
-/// switch the extent ONLY for OFFLINE PCs. Online PCs keep their current clone
-/// (the running game isn't disturbed); their switch is deferred until the PC
-/// reconnects. Returns (switched, deferred) PC names.
+/// Online-aware cycle: prestage a clone for every target. Online PCs are deferred
+/// (switch postponed until reconnect); offline PCs are switched now. Returns
+/// per-PC state updates (pc -> PcSwitchState) for the caller to merge into the
+/// persistent store.
 pub async fn run_cycle_online(
     api: &dyn TrueNasApi,
     source_zvol: &str,
     targets: &[IscsiTarget],
     snapshot_name: &str,
     online: &[String],
-) -> Result<(Vec<String>, Vec<(String, String)>), String> {
+) -> Result<Vec<(String, PcSwitchState)>, String> {
     let existing = api.snapshot_list(source_zvol).await;
     let snap = match existing.iter().find(|s| s.name == snapshot_name) {
         Some(s) => s.clone(),
         None => api.snapshot_create(source_zvol, snapshot_name).await?,
     };
     let is_online = |name: &str| online.iter().any(|o| o.eq_ignore_ascii_case(name));
-    let mut switched = Vec::new();
-    let mut deferred: Vec<(String, String)> = Vec::new(); // (pc, pending clone)
+    let mut updates: Vec<(String, PcSwitchState)> = Vec::new();
     for t in targets {
         let ver = snapshot_name.trim_start_matches("snp-");
         let clone_dst = format!("Games/cln-{}-{}", t.name, ver);
@@ -71,16 +115,95 @@ pub async fn run_cycle_online(
             tracing::warn!("clone {} failed: {e}", clone_dst);
             continue;
         }
+        let mut st = PcSwitchState {
+            pending_clone: Some(clone_dst.clone()),
+            ..Default::default()
+        };
         if is_online(&t.name) {
-            // defer: PC is on its clone (game running); switch later on reconnect.
-            deferred.push((t.name.clone(), clone_dst));
+            st.status = "deferred".to_string();
         } else if let Err(e) = api.extent_update_disk(t.extent_id, &format!("zvol/{clone_dst}")).await {
             tracing::warn!("extent switch for {} failed: {e}", t.name);
+            continue;
         } else {
-            switched.push(t.name.clone());
+            st.status = "switched".to_string();
+            st.prev_extent_path = Some(t.extent_disk.clone());
+            st.switched_at = Some(now_secs());
+        }
+        updates.push((t.name.clone(), st));
+    }
+    Ok(updates)
+}
+
+/// One monitor tick (ClubFoundry-style state machine):
+/// - deferred PC that went offline -> switch its extent (save prev path), status=switched;
+/// - switched PC back online -> VERIFY: clean the old clone, status=in_sync;
+/// - switched PC still offline past timeout -> ROLLBACK extent to prev path.
+/// Mutates the store; returns changed PC names.
+pub async fn manage_switches(
+    api: &dyn TrueNasApi,
+    store: &mut HashMap<String, PcSwitchState>,
+    online: &[String],
+    targets: &[IscsiTarget],
+    now: u64,
+) -> Vec<String> {
+    let is_online = |name: &str| online.iter().any(|o| o.eq_ignore_ascii_case(name));
+    let mut changed = Vec::new();
+    for (pc, state) in store.iter_mut() {
+        let online_pc = is_online(pc);
+        let target = targets.iter().find(|t| t.name.eq_ignore_ascii_case(pc));
+        match state.status.as_str() {
+            "deferred" => {
+                if !online_pc {
+                    if let (Some(t), Some(clone)) = (target, state.pending_clone.clone()) {
+                        let prev = t.extent_disk.clone();
+                        match api.extent_update_disk(t.extent_id, &format!("zvol/{clone}")).await {
+                            Ok(_) => {
+                                state.prev_extent_path = Some(prev);
+                                state.status = "switched".to_string();
+                                state.switched_at = Some(now);
+                                changed.push(pc.clone());
+                            }
+                            Err(e) => tracing::warn!("deferred switch for {} failed: {e}", pc),
+                        }
+                    }
+                }
+            }
+            "switched" => {
+                if online_pc {
+                    // VERIFY: PC reconnected onto the new clone -> clean the old clone.
+                    if let Some(prev) = state.prev_extent_path.clone() {
+                        let old_clone = prev.trim_start_matches("zvol/");
+                        match api.dataset_delete(&old_clone).await {
+                            Ok(_) => info!("verified {}: cleaned old clone {}", pc, old_clone),
+                            Err(e) => tracing::warn!("cleanup old clone for {} failed: {e}", pc),
+                        }
+                    }
+                    state.status = "in_sync".to_string();
+                    state.pending_clone = None;
+                    state.prev_extent_path = None;
+                    state.switched_at = None;
+                    changed.push(pc.clone());
+                } else if let Some(at) = state.switched_at {
+                    // ROLLBACK on timeout: switched but PC never reconnected (24h).
+                    if now.saturating_sub(at) > 24 * 3600 {
+                        if let (Some(t), Some(prev)) = (target, state.prev_extent_path.clone()) {
+                            match api.extent_update_disk(t.extent_id, &prev).await {
+                                Ok(_) => {
+                                    tracing::warn!("rolled back {} to previous clone (timeout)", pc);
+                                    state.status = "deferred".to_string();
+                                    state.switched_at = None;
+                                    changed.push(pc.clone());
+                                }
+                                Err(e) => tracing::warn!("rollback for {} failed: {e}", pc),
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
         }
     }
-    Ok((switched, deferred))
+    changed
 }
 
 /// Состояние одного ПК: на каком снапшоте мастера он сейчас.
@@ -260,19 +383,63 @@ mod tests {
     async fn run_cycle_online_defers_online_switches_offline() {
         let m = MockTrueNas::default();
         let targets = two_targets(); // pc1 (extent 10), pc2 (extent 20)
-        let (switched, deferred) =
-            run_cycle_online(&m, "Games/zvolnew", &targets, "snp-t", &["pc1".to_string()])
-                .await
-                .unwrap();
-        // pc1 online -> deferred (extent NOT switched); pc2 offline -> switched.
-        assert_eq!(switched, vec!["pc2".to_string()]);
-        assert_eq!(deferred.len(), 1);
-        assert_eq!(deferred[0].0, "pc1");
+        let updates = run_cycle_online(&m, "Games/zvolnew", &targets, "snp-t", &["pc1".to_string()])
+            .await
+            .unwrap();
+        let map: std::collections::HashMap<String, PcSwitchState> = updates.into_iter().collect();
+        // pc1 online -> deferred (extent NOT switched), pending clone recorded.
+        assert_eq!(map["pc1"].status, "deferred");
+        assert!(map["pc1"].pending_clone.is_some());
+        // pc2 offline -> switched (extent switched, prev path saved).
+        assert_eq!(map["pc2"].status, "switched");
+        assert!(map["pc2"].prev_extent_path.is_some());
         let calls = m.calls.lock().unwrap();
         assert!(calls.iter().any(|c| c.contains("extent_update_disk e20")), "pc2 switched");
         assert!(!calls.iter().any(|c| c.contains("extent_update_disk e10")), "pc1 deferred");
-        // both clones created (prestage)
-        assert!(calls.iter().any(|c| c.contains("snapshot_clone")));
+        assert!(calls.iter().any(|c| c.contains("snapshot_clone")), "clones prestaged");
+    }
+
+    #[tokio::test]
+    async fn manage_switches_deferred_offline_switches() {
+        let m = MockTrueNas::default();
+        let targets = two_targets(); // pc1 extent 10, extent_disk zvol/old1
+        let mut store = std::collections::HashMap::new();
+        store.insert(
+            "pc1".to_string(),
+            PcSwitchState {
+                pending_clone: Some("Games/cln-pc1-2".into()),
+                status: "deferred".into(),
+                ..Default::default()
+            },
+        );
+        // pc1 offline -> switch extent to pending clone, save prev path.
+        manage_switches(&m, &mut store, &[], &targets, now_secs()).await;
+        assert_eq!(store["pc1"].status, "switched");
+        assert_eq!(store["pc1"].prev_extent_path.as_deref(), Some("zvol/old1"));
+        let calls = m.calls.lock().unwrap();
+        assert!(calls.iter().any(|c| c.contains("extent_update_disk e10 -> zvol/Games/cln-pc1-2")));
+    }
+
+    #[tokio::test]
+    async fn manage_switches_verify_cleans_old_clone() {
+        let m = MockTrueNas::default();
+        let targets = two_targets();
+        let mut store = std::collections::HashMap::new();
+        store.insert(
+            "pc1".to_string(),
+            PcSwitchState {
+                pending_clone: Some("Games/cln-pc1-2".into()),
+                prev_extent_path: Some("zvol/Games/cln-pc1-1".into()),
+                status: "switched".into(),
+                switched_at: Some(now_secs()),
+            },
+        );
+        // pc1 online -> VERIFY: clean old clone, mark in_sync.
+        manage_switches(&m, &mut store, &["pc1".to_string()], &targets, now_secs()).await;
+        assert_eq!(store["pc1"].status, "in_sync");
+        assert!(store["pc1"].prev_extent_path.is_none());
+        let calls = m.calls.lock().unwrap();
+        assert!(calls.iter().any(|c| c == "dataset_delete Games/cln-pc1-1"), "old clone cleaned");
     }
 
     #[tokio::test]
