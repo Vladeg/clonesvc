@@ -26,7 +26,11 @@ pub async fn run_cycle(
         None => api.snapshot_create(source_zvol, snapshot_name).await?,
     };
     for t in targets {
-        let clone_dst = format!("Games/cln-{}", t.name);
+        // уникальное имя клона на цикл (метка из имени снапшота), чтобы
+        // повторный запуск не падал на «датасет уже существует»; старые
+        // клоны копятся и удаляются вручную (cleanup выключен).
+        let ver = snapshot_name.trim_start_matches("snp-");
+        let clone_dst = format!("Games/cln-{}-{}", t.name, ver);
         api.snapshot_clone(&snap.id, &clone_dst).await?;
         // switch: re-point this target's extent to the new clone
         api.extent_update_disk(t.extent_id, &format!("zvol/{clone_dst}")).await?;
@@ -93,9 +97,9 @@ mod tests {
         assert!(calls[1].contains("snapshot_create"));
         assert!(calls[2].contains("snapshot_clone"));
         assert!(calls[3].contains("extent_update_disk"));
-        // переключение указало на новый клон
-        assert!(calls.iter().any(|c| c.contains("extent_update_disk e10 -> zvol/Games/cln-pc1")));
-        assert!(calls.iter().any(|c| c.contains("extent_update_disk e20 -> zvol/Games/cln-pc2")));
+        // переключение указало на новый клон (уникальное имя на цикл)
+        assert!(calls.iter().any(|c| c.contains("extent_update_disk e10 -> zvol/Games/cln-pc1-test")));
+        assert!(calls.iter().any(|c| c.contains("extent_update_disk e20 -> zvol/Games/cln-pc2-test")));
     }
 
     #[tokio::test]
