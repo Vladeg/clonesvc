@@ -65,18 +65,20 @@ cat > docker-compose.yml <<'YML'
 services:
   clonesvc:
     image: ghcr.io/vladeg/clonesvc:latest
+    container_name: clonesvc
     network_mode: host
     environment:
       TRUENAS_HOST: http://localhost
       TRUENAS_API_KEY: ${TRUENAS_API_KEY}
       SOURCE_ZVOL: ${SOURCE_ZVOL:-Games/zvolnew}
       INTERVAL_MINUTES: ${INTERVAL_MINUTES:-360}
-      CLEANUP_ENABLED: ${CLEANUP_ENABLED:-false}
+      CLEANUP_ENABLED: ${CLEANUP_ENABLED:-true}
     volumes:
       - clonesvc-data:/app/data
     restart: unless-stopped
   clonesvc-updater:
     image: ghcr.io/vladeg/clonesvc-updater:latest
+    container_name: clonesvc-updater
     network_mode: host
     environment:
       GHCR_IMAGE: ${GHCR_IMAGE:-ghcr.io/vladeg/clonesvc}
