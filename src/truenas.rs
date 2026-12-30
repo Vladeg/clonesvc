@@ -19,7 +19,7 @@ pub struct Extent {
     pub name: String,
     pub disk: String,
     /// ZVOL identity — unique per clone; used by VERIFY to confirm the extent
-    /// points at the expected new clone (ClubFoundry tracks serial/naa).
+    /// points at the expected new clone (serial/naa identity).
     pub serial: String,
     pub naa: String,
 }
@@ -75,11 +75,11 @@ pub trait TrueNasApi: Send + Sync {
     /// names of targets with an active iSCSI session (PCs currently connected)
     async fn iscsi_online_targets(&self) -> Vec<String>;
     /// (target name, initiator IP) pairs from active iSCSI sessions — the PC's
-    /// IP for ICMP liveness probing (ClubFoundry pings computers.ip_address).
+    /// IP for ICMP liveness probing.
     async fn iscsi_session_ips(&self) -> Vec<(String, String)>;
     /// list dataset names under a prefix (e.g. "Games/cln-") — for clone cleanup
     async fn dataset_list(&self, prefix: &str) -> Vec<String>;
-    /// used-bytes of a dataset/zvol (ClubFoundry source-change gate signal).
+    /// used-bytes of a dataset/zvol (source-change gate signal).
     /// `None` when unavailable — callers must fail OPEN (treat as changed).
     async fn dataset_used_bytes(&self, dataset: &str) -> Option<u64>;
     /// creation time (epoch seconds) of a dataset — used by the cleanup buffer
@@ -274,8 +274,9 @@ fn parse_iso_epoch(s: &str) -> Option<u64> {
         (0, 0, 0)
     };
     // days from epoch (Howard Hinnant's algorithm), then pack y/md/h/ms.
+    // `y` is unsigned (years are positive), so the era branch collapses.
     let y = if month <= 2 { year - 1 } else { year };
-    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let era = y / 400;
     let yoe = y - era * 400;
     let doy = (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + day - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;

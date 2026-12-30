@@ -49,7 +49,7 @@ struct PcStatus {
 type StatusState = Arc<RwLock<RunStatus>>;
 
 /// Per-PC switch states, persisted across restarts. Online PCs whose extent
-/// switch is postponed until reconnect (ClubFoundry-style).
+/// switch is postponed until reconnect.
 type DeferredState = Arc<RwLock<std::collections::HashMap<String, PcSwitchState>>>;
 
 /// Shared state for the web handlers: config, runtime status, config file path.
@@ -185,7 +185,7 @@ async fn main() {
                     })
                     .collect();
             }
-            // Active-PC detection (ClubFoundry): only create clones for PCs that
+            // Active-PC detection: only create clones for PCs that
             // have an iSCSI session now or have EVER had one. A spare machine with
             // a target but no initiator login (never connects) is inactive: no
             // clone is minted and its orphaned clones are purged.
@@ -263,7 +263,7 @@ async fn main() {
                 }
                 continue;
             }
-            // Source-change gate (ClubFoundry): skip minting an identical version
+            // Source-change gate: skip minting an identical version
             // when the master zvol did not change since the last cycle, so we do
             // not churn no-op switches. Fail OPEN: an unknown signal (first run /
             // API error) is treated as "changed" so a real update is never skipped.
@@ -317,8 +317,8 @@ async fn main() {
                     !disk.eq_ignore_ascii_case(&source) && is_managed(&t.name)
                 })
                 .collect();
-            // Liveness via ICMP ping (ClubFoundry host-liveness), not the
-            // iSCSI session: SCST keeps a dead session open through a reboot, so
+            // Liveness via ICMP ping, not the iSCSI session: SCST keeps a dead
+            // session open through a reboot, so
             // session presence cannot tell an online PC from a rebooting one.
             let target_names: Vec<String> = targets.iter().map(|t| t.name.clone()).collect();
             let online = online_via_ping(&api, &target_names, &pc_ips_path()).await;
@@ -396,7 +396,7 @@ async fn main() {
         }
     });
 
-    // Monitor: ClubFoundry-style adaptive ICMP liveness. A continuous ping loop
+    // Monitor: adaptive ICMP liveness. A continuous ping loop
     // over the tracked PCs: normal cadence 3s, dropping to 100ms the moment a PC
     // shows its first failed ping; after 5 consecutive failures (~500ms of loss)
     // the PC is confirmed down and its deferred switch fires. The iSCSI session
@@ -648,7 +648,7 @@ async fn get_status(State(ws): State<WebState>) -> Json<serde_json::Value> {
     Json(val)
 }
 
-/// Event journal (ClubFoundry history-service): newest events, pruned to a
+/// Event journal: newest events, pruned to a
 /// 30-day retention window so the file stays bounded.
 async fn get_history() -> Json<serde_json::Value> {
     let events = clonesvc::history::load_and_prune(&clonesvc::history::history_path(), 30, 500);

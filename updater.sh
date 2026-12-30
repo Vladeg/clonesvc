@@ -1,8 +1,7 @@
 #!/bin/sh
 # Апдейтер-sidecar: periodically checks GHCR for a newer clonesvc image and
 # updates the main container (pull + recreate via compose), with a health gate
-# and rollback on failure. Mirrors ClubFoundry's updater sidecar, but the
-# update source is GHCR instead of a cloud.
+# and rollback on failure. The update source is GHCR (no cloud).
 set -eu
 
 IMAGE="${GHCR_IMAGE:-ghcr.io/OWNER/clonesvc}"

@@ -26,7 +26,7 @@ pub struct Config {
     /// обслуживать все обнаруженные (кроме эталона). Заполняется галочками в веб-морде.
     #[serde(default)]
     pub managed_pcs: Vec<String>,
-    /// ClubFoundry cleanup buffer: minutes a clone is kept even when unreferenced,
+    /// Cleanup buffer: minutes a clone is kept even when unreferenced,
     /// so a rollback inside the window is possible. 0 disables the buffer.
     #[serde(default = "default_cleanup_buffer_minutes")]
     pub cleanup_buffer_minutes: u64,

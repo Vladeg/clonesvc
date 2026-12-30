@@ -1,4 +1,4 @@
-//! Persistent event journal (ClubFoundry history-service, local-only).
+//! Persistent event journal (local-only).
 //!
 //! Append-only JSONL so recording is cheap and crash-safe; old entries are
 //! pruned on load so the file cannot grow without bound. Events carry a

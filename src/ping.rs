@@ -1,18 +1,17 @@
-//! Host liveness via ICMP — the ClubFoundry `host-liveness` approach.
+//! Host liveness via ICMP.
 //!
 //! Why ping and not the iSCSI session: TrueNAS SCST keeps a dead session open
 //! until the NOP timeout (minutes), so a rebooting PC still looks "connected"
 //! through the whole window in which a reboot-driven switch has to act. ICMP is
 //! the only signal that answers "is the PC up right now" honestly.
 //!
-//! ClubFoundry cadence (decoded from the app config): a continuous ADAPTIVE ping
-//! loop over the PCs awaiting a switch. Normal cadence 3000 ms; the moment a PC
-//! shows its first failed ping it enters rapid mode and the whole loop drops to
-//! 100 ms; after `PING_FAIL_THRESHOLD` (5) consecutive failures — ~500 ms of
-//! continuous packet loss — the PC is confirmed offline and the switch fires.
-//! Any reply resets the PC to normal.
+//! Cadence: a continuous ADAPTIVE ping loop over the PCs awaiting a switch.
+//! Normal cadence 3000 ms; the moment a PC shows its first failed ping it enters
+//! rapid mode and the whole loop drops to 100 ms; after `PING_FAIL_THRESHOLD`
+//! (5) consecutive failures — ~500 ms of continuous packet loss — the PC is
+//! confirmed offline and the switch fires. Any reply resets the PC to normal.
 //!
-//! Fail-closed (ClubFoundry audit item): if the `ping` binary cannot spawn
+//! Fail-closed: if the `ping` binary cannot spawn
 //! (missing/unprivileged) every host is treated as UP so we do not mass-trigger
 //! SWITCHes; a PC with no recorded IP is not probed and counts as UP.
 
@@ -20,7 +19,7 @@ use std::collections::HashMap;
 use std::process::Command;
 use std::sync::Arc;
 
-/// ClubFoundry defaults (decoded from the running app config).
+/// Liveness probe defaults.
 pub const PING_NORMAL_INTERVAL_MS: u64 = 3000;
 pub const PING_RAPID_INTERVAL_MS: u64 = 100;
 pub const PING_FAIL_THRESHOLD: usize = 5;
@@ -44,7 +43,7 @@ fn default_ping() -> PingFn {
     Arc::new(system_ping)
 }
 
-/// Per-PC liveness tracking state (the ClubFoundry `pingTargets` entry).
+/// Per-PC liveness tracking state.
 #[derive(Clone, Default, Debug)]
 pub struct PingState {
     pub fail_count: usize,
@@ -52,7 +51,7 @@ pub struct PingState {
 }
 
 /// Adaptive next-cycle delay: rapid cadence while any PC is in rapid mode,
-/// otherwise the normal cadence (ClubFoundry `schedulePingCycle`).
+/// otherwise the normal cadence.
 pub fn next_delay_ms(states: &HashMap<String, PingState>) -> u64 {
     if states.values().any(|s| s.rapid) {
         PING_RAPID_INTERVAL_MS

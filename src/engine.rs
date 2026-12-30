@@ -6,8 +6,8 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use tracing::info;
 
-/// Per-PC switch state, persisted across restarts (ClubFoundry-style state
-/// machine). `status`: "" (idle), "deferred" (online, switch postponed),
+/// Per-PC switch state, persisted across restarts (state machine).
+/// `status`: "" (idle), "deferred" (online, switch postponed),
 /// "switched" (extent re-pointed, awaiting verify), "in_sync" (verified).
 #[derive(Serialize, Deserialize, Clone, Default)]
 pub struct PcSwitchState {
@@ -20,7 +20,7 @@ pub struct PcSwitchState {
     #[serde(default)]
     pub switched_at: Option<u64>,
     /// Expected extent serial of the new clone, recorded at switch time. VERIFY
-    /// checks the extent still has this serial (identity), ClubFoundry-style.
+    /// checks the extent still has this serial (identity).
     #[serde(default)]
     pub expected_extent_serial: Option<String>,
 }
@@ -45,7 +45,7 @@ pub fn save_switch_state(path: &Path, map: &HashMap<String, PcSwitchState>) {
     let _ = std::fs::write(path, serde_json::to_string_pretty(map).unwrap_or_default());
 }
 
-/// Persisted last-known PC IP map (ClubFoundry `computers.ip_address`): the IP
+/// Persisted last-known PC IP map: the IP
 /// is harvested from iSCSI sessions and kept so a PC whose session has dropped
 /// can still be ICMP-probed for liveness.
 pub fn pc_ips_path() -> PathBuf {
@@ -68,7 +68,7 @@ pub fn save_pc_ips(path: &Path, map: &HashMap<String, String>) {
     let _ = std::fs::write(path, serde_json::to_string_pretty(map).unwrap_or_default());
 }
 
-/// ClubFoundry source-change gate: last-seen used-bytes of the master zvol.
+/// Source-change gate: last-seen used-bytes of the master zvol.
 /// Stored so a cycle can skip minting an identical version when the master did
 /// not change. `None` (first run / unreadable) => fail OPEN (treat as changed).
 pub fn source_signal_path() -> PathBuf {
@@ -129,7 +129,7 @@ pub async fn purge_inactive_clones(api: &dyn TrueNasApi, pc: &str) -> Vec<String
     deleted
 }
 
-/// Liveness of the given PCs via ICMP (ClubFoundry host-liveness), replacing the
+/// Liveness of the given PCs via ICMP, replacing the
 /// unreliable iSCSI-session presence check. Harvests each PC's IP from active
 /// sessions into the persisted map, then pings concurrently. Returns the subset
 /// of `pcs` that are UP. Fail-closed: no IP / broken ping => treated as UP.
@@ -239,7 +239,7 @@ pub async fn run_cycle_online(
     Ok(updates)
 }
 
-/// One monitor tick (ClubFoundry-style state machine):
+/// One monitor tick (state machine):
 /// - deferred PC that went offline -> switch its extent (save prev path), status=switched;
 /// - switched PC back online -> VERIFY: clean the old clone, status=in_sync;
 /// - switched PC still offline past timeout -> ROLLBACK extent to prev path.
@@ -282,7 +282,7 @@ pub async fn manage_switches(
             }
             "switched" => {
                 if online_pc {
-                    // VERIFY (ClubFoundry-style): the extent must point at the new clone
+                    // VERIFY: the extent must point at the new clone
                     // (disk path) AND carry the recorded serial identity.
                     let (pending, expected_serial) = (state.pending_clone.clone(), state.expected_extent_serial.clone());
                     let verified = target
@@ -424,7 +424,7 @@ pub async fn cleanup_unused(
 /// newer clone; the old one is orphaned). `prefix` filters clones, e.g. "Games/cln-".
 /// `keep_version` is the current cycle's version: clones of that version are never
 /// deleted, because the PC has not connected to them yet (it reconnects on reboot).
-/// `buffer_minutes` is the ClubFoundry cleanup buffer: a clone younger than this
+/// `buffer_minutes` is the cleanup buffer: a clone younger than this
 /// window is kept even if unreferenced, so a rollback within the window is possible.
 pub async fn cleanup_unused_clones(
     api: &dyn TrueNasApi,
