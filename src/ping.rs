@@ -3,24 +3,27 @@
 //! Why ping and not the iSCSI session: TrueNAS SCST keeps a dead session open
 //! until the NOP timeout (minutes), so a rebooting PC still looks "connected"
 //! through the whole window in which a reboot-driven switch has to act. ICMP is
-//! the only signal that answers "is the PC up right now" honestly. A PC is DOWN
-//! only after `PING_FAIL_THRESHOLD` consecutive failed pings at the rapid
-//! cadence; any reply means it is up.
+//! the only signal that answers "is the PC up right now" honestly.
 //!
-//! Fail-closed (ClubFoundry audit item): if the `ping` binary cannot even spawn
-//! (missing/unprivileged), every host is treated as UP so we do not mass-trigger
-//! SWITCHes for the whole club; likewise a PC with no recorded IP is not probed.
+//! ClubFoundry cadence (decoded from the app config): a continuous ADAPTIVE ping
+//! loop over the PCs awaiting a switch. Normal cadence 3000 ms; the moment a PC
+//! shows its first failed ping it enters rapid mode and the whole loop drops to
+//! 100 ms; after `PING_FAIL_THRESHOLD` (5) consecutive failures — ~500 ms of
+//! continuous packet loss — the PC is confirmed offline and the switch fires.
+//! Any reply resets the PC to normal.
+//!
+//! Fail-closed (ClubFoundry audit item): if the `ping` binary cannot spawn
+//! (missing/unprivileged) every host is treated as UP so we do not mass-trigger
+//! SWITCHes; a PC with no recorded IP is not probed and counts as UP.
 
+use std::collections::HashMap;
 use std::process::Command;
 use std::sync::Arc;
-use std::time::Duration;
 
-/// Consecutive failed pings before a host counts as down (ClubFoundry default
-/// ~500 ms of continuous packet loss on defaults).
-pub const PING_FAIL_THRESHOLD: usize = 3;
-/// Interval between the rapid probe pings, milliseconds.
-pub const PING_RAPID_INTERVAL_MS: u64 = 200;
-/// Per-ping reply timeout, milliseconds.
+/// ClubFoundry defaults (decoded from the running app config).
+pub const PING_NORMAL_INTERVAL_MS: u64 = 3000;
+pub const PING_RAPID_INTERVAL_MS: u64 = 100;
+pub const PING_FAIL_THRESHOLD: usize = 5;
 pub const PING_TIMEOUT_MS: u64 = 1000;
 
 /// Injectable ping: `Ok(true)` = host replied (up), `Ok(false)` = no reply
@@ -41,34 +44,94 @@ fn default_ping() -> PingFn {
     Arc::new(system_ping)
 }
 
-/// ClubFoundry `probeHostDown`: ping `PING_FAIL_THRESHOLD` times at the rapid
-/// cadence; down only if every probe fails. A single reply means up. If the ping
-/// cannot spawn, fail closed (report "not down").
-pub async fn probe_host_down_with(ip: &str, ping: PingFn) -> bool {
-    for i in 0..PING_FAIL_THRESHOLD {
-        let ip = ip.to_string();
-        let ping = ping.clone();
-        let res = tokio::task::spawn_blocking(move || ping(&ip)).await.unwrap_or(Err(()));
-        match res {
-            Ok(true) => return false, // replied -> up
-            Ok(false) => {}           // no reply -> keep probing
-            Err(_) => return false,   // ping binary broken -> fail closed
-        }
-        if i + 1 < PING_FAIL_THRESHOLD {
-            tokio::time::sleep(Duration::from_millis(PING_RAPID_INTERVAL_MS)).await;
+/// Per-PC liveness tracking state (the ClubFoundry `pingTargets` entry).
+#[derive(Clone, Default, Debug)]
+pub struct PingState {
+    pub fail_count: usize,
+    pub rapid: bool,
+}
+
+/// Adaptive next-cycle delay: rapid cadence while any PC is in rapid mode,
+/// otherwise the normal cadence (ClubFoundry `schedulePingCycle`).
+pub fn next_delay_ms(states: &HashMap<String, PingState>) -> u64 {
+    if states.values().any(|s| s.rapid) {
+        PING_RAPID_INTERVAL_MS
+    } else {
+        PING_NORMAL_INTERVAL_MS
+    }
+}
+
+/// One ping cycle over the tracked PCs, evaluated concurrently. Updates each
+/// PC's state: a reply resets `fail_count`/`rapid`; a miss increments
+/// `fail_count` and flags `rapid`. Returns the PCs confirmed down — those whose
+/// `fail_count` reached `PING_FAIL_THRESHOLD`. A PC with no recorded IP is
+/// skipped (fail closed); a broken ping binary is treated as up.
+pub async fn ping_cycle_with(
+    pcs: &[String],
+    ips: &HashMap<String, String>,
+    states: &mut HashMap<String, PingState>,
+    ping: PingFn,
+) -> Vec<String> {
+    let mut tasks = Vec::new();
+    for pc in pcs {
+        if let Some(ip) = ips.get(pc) {
+            let ip = ip.clone();
+            let pc_task = pc.clone();
+            let pc_key = pc.clone();
+            let ping = ping.clone();
+            tasks.push((
+                pc_key,
+                tokio::spawn(async move {
+                    let res =
+                        tokio::task::spawn_blocking(move || ping(&ip)).await.unwrap_or(Err(()));
+                    (pc_task, res)
+                }),
+            ));
         }
     }
-    true // every probe failed -> down
+    let mut down = Vec::new();
+    for (pc, handle) in tasks {
+        if let Ok((_, res)) = handle.await {
+            let st = states.entry(pc.clone()).or_default();
+            match res {
+                Ok(true) => {
+                    st.fail_count = 0;
+                    st.rapid = false;
+                }
+                Ok(false) => {
+                    st.fail_count += 1;
+                    st.rapid = true;
+                    if st.fail_count >= PING_FAIL_THRESHOLD {
+                        down.push(pc);
+                    }
+                }
+                Err(_) => {
+                    // ping binary broken -> fail closed (treat as up).
+                    st.fail_count = 0;
+                    st.rapid = false;
+                }
+            }
+        }
+    }
+    down
 }
 
-pub async fn probe_host_down(ip: &str) -> bool {
-    probe_host_down_with(ip, default_ping()).await
+pub async fn ping_cycle(
+    pcs: &[String],
+    ips: &HashMap<String, String>,
+    states: &mut HashMap<String, PingState>,
+) -> Vec<String> {
+    ping_cycle_with(pcs, ips, states, default_ping()).await
 }
 
-/// Liveness of every PC via ICMP, evaluated concurrently. Returns the subset of
-/// `pcs` that are UP. A PC with no recorded IP is not probed and is reported UP
-/// (fail closed — we cannot ask, so we do not declare it down).
-pub async fn online_pcs_with(pcs: &[String], ips: &std::collections::HashMap<String, String>, ping: PingFn) -> Vec<String> {
+/// One-shot online check used by the cycle (not the adaptive monitor loop):
+/// ping each PC once; a reply means online. No recorded IP => online (fail
+/// closed). Broken ping binary => online.
+pub async fn online_pcs(pcs: &[String], ips: &HashMap<String, String>) -> Vec<String> {
+    online_pcs_with(pcs, ips, default_ping()).await
+}
+
+pub async fn online_pcs_with(pcs: &[String], ips: &HashMap<String, String>, ping: PingFn) -> Vec<String> {
     let mut online: Vec<String> = Vec::new();
     let mut tasks = Vec::new();
     for pc in pcs {
@@ -80,84 +143,105 @@ pub async fn online_pcs_with(pcs: &[String], ips: &std::collections::HashMap<Str
                 let ping = ping.clone();
                 tasks.push((
                     pc_key,
-                    tokio::spawn(async move { (pc_task, !probe_host_down_with(&ip, ping).await) }),
+                    tokio::spawn(async move {
+                        let res =
+                            tokio::task::spawn_blocking(move || ping(&ip)).await.unwrap_or(Err(()));
+                        (pc_task, res)
+                    }),
                 ));
             }
-            None => online.push(pc.clone()), // no IP -> fail closed (treat as up)
+            None => online.push(pc.clone()),
         }
     }
-    for (_, handle) in tasks {
-        if let Ok((pc, up)) = handle.await {
-            if up {
-                online.push(pc);
+    for (pc, handle) in tasks {
+        if let Ok((_, res)) = handle.await {
+            match res {
+                Ok(true) => online.push(pc),
+                Ok(false) => {} // no reply -> offline, excluded
+                Err(_) => online.push(pc), // broken ping -> fail closed
             }
         }
     }
     online
 }
 
-pub async fn online_pcs(pcs: &[String], ips: &std::collections::HashMap<String, String>) -> Vec<String> {
-    online_pcs_with(pcs, ips, default_ping()).await
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashMap;
-    use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[tokio::test]
-    async fn down_only_after_all_probes_fail() {
-        let ping: PingFn = Arc::new(|_| Ok::<bool, ()>(false));
-        assert!(probe_host_down_with("10.0.0.9", ping).await);
+    async fn adaptive_delay_drops_to_rapid_when_any_pc_is_rapid() {
+        let mut states = HashMap::new();
+        states.insert("a".into(), PingState::default());
+        assert_eq!(next_delay_ms(&states), PING_NORMAL_INTERVAL_MS);
+        states.get_mut("a").unwrap().rapid = true;
+        assert_eq!(next_delay_ms(&states), PING_RAPID_INTERVAL_MS);
     }
 
     #[tokio::test]
-    async fn up_as_soon_as_any_reply() {
-        let ping: PingFn = Arc::new(|_| Ok::<bool, ()>(true));
-        assert!(!probe_host_down_with("10.0.0.9", ping).await);
-    }
-
-    #[tokio::test]
-    async fn fail_closed_when_ping_binary_broken() {
-        let ping: PingFn = Arc::new(|_| Err(()));
-        // cannot ask -> do NOT declare down (avoids mass SWITCH on a broken ping).
-        assert!(!probe_host_down_with("10.0.0.9", ping).await);
-    }
-
-    #[tokio::test]
-    async fn transient_loss_then_reply_is_up() {
-        let n = Arc::new(AtomicUsize::new(0));
-        let n2 = n.clone();
-        let ping: PingFn = Arc::new(move |_| {
-            if n2.fetch_add(1, Ordering::SeqCst) < 2 {
-                Ok::<bool, ()>(false)
-            } else {
-                Ok(true)
-            }
-        });
-        assert!(!probe_host_down_with("10.0.0.9", ping).await);
-    }
-
-    #[tokio::test]
-    async fn online_pcs_splits_live_and_dead_and_fails_closed_without_ip() {
+    async fn ping_cycle_confirms_down_only_after_fail_threshold() {
         let mut ips = HashMap::new();
-        ips.insert("live".to_string(), "10.0.0.1".to_string());
-        ips.insert("dead".to_string(), "10.0.0.2".to_string());
-        // "noip" has no recorded IP -> fail closed (counted up, not probed).
-        let ping: PingFn = Arc::new(|ip| {
-            if ip == "10.0.0.2" {
+        ips.insert("dead".into(), "10.0.0.2".into());
+        ips.insert("live".into(), "10.0.0.1".into());
+        let mut states = HashMap::new();
+        let down_ping: PingFn = Arc::new(|ip| Ok(ip == "10.0.0.1")); // dead ip => no reply
+
+        // Below threshold: not confirmed down yet, but rapid flagged.
+        let down = ping_cycle_with(&["dead".into(), "live".into()], &ips, &mut states, down_ping.clone()).await;
+        assert!(down.is_empty());
+        assert!(states["dead"].rapid);
+        assert_eq!(states["dead"].fail_count, 1);
+        assert_eq!(states["live"].fail_count, 0);
+
+        // Reach the threshold on the dead PC.
+        for _ in 0..PING_FAIL_THRESHOLD - 1 {
+            ping_cycle_with(&["dead".into()], &ips, &mut states, down_ping.clone()).await;
+        }
+        let down = ping_cycle_with(&["dead".into()], &ips, &mut states, down_ping.clone()).await;
+        assert_eq!(down, vec!["dead".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn ping_cycle_reply_resets_state() {
+        let mut ips = HashMap::new();
+        ips.insert("flaky".into(), "10.0.0.3".into());
+        let mut states = HashMap::new();
+        let n = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let n2 = n.clone();
+        // first two cycles: no reply; then replies.
+        let ping: PingFn = Arc::new(move |_| {
+            if n2.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < 2 {
                 Ok::<bool, ()>(false)
             } else {
                 Ok(true)
             }
         });
-        let pcs = vec![
-            "live".to_string(),
-            "dead".to_string(),
-            "noip".to_string(),
-        ];
-        let online = online_pcs_with(&pcs, &ips, ping).await;
+        ping_cycle_with(&["flaky".into()], &ips, &mut states, ping.clone()).await;
+        ping_cycle_with(&["flaky".into()], &ips, &mut states, ping.clone()).await;
+        assert_eq!(states["flaky"].fail_count, 2);
+        ping_cycle_with(&["flaky".into()], &ips, &mut states, ping).await;
+        assert_eq!(states["flaky"].fail_count, 0);
+        assert!(!states["flaky"].rapid);
+    }
+
+    #[tokio::test]
+    async fn broken_ping_is_fail_closed_up() {
+        let mut ips = HashMap::new();
+        ips.insert("host".into(), "10.0.0.4".into());
+        let mut states = HashMap::new();
+        let broken: PingFn = Arc::new(|_| Err(()));
+        let down = ping_cycle_with(&["host".into()], &ips, &mut states, broken).await;
+        assert!(down.is_empty());
+        assert_eq!(states["host"].fail_count, 0);
+    }
+
+    #[tokio::test]
+    async fn online_pcs_splits_live_dead_and_fails_closed_without_ip() {
+        let mut ips = HashMap::new();
+        ips.insert("live".into(), "10.0.0.1".into());
+        ips.insert("dead".into(), "10.0.0.2".into());
+        let ping: PingFn = Arc::new(|ip| Ok(ip == "10.0.0.1"));
+        let online = online_pcs_with(&["live".into(), "dead".into(), "noip".into()], &ips, ping).await;
         assert!(online.iter().any(|p| p == "live"));
         assert!(online.iter().any(|p| p == "noip"), "no-IP PC fails closed (up)");
         assert!(!online.iter().any(|p| p == "dead"));

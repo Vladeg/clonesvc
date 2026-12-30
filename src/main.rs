@@ -7,10 +7,11 @@ use axum::{
 use clonesvc::config::Config;
 use clonesvc::engine::{
     cleanup_unused, cleanup_unused_clones, discover_pcs, discover_targets, ensure_targets,
-    load_source_signal, load_switch_state, manage_switches, now_secs, online_via_ping, pc_ips_path,
-    run_cycle_online, save_source_signal, save_switch_state, source_signal_path, switch_state_path,
-    PcState, PcSwitchState,
+    load_pc_ips, load_source_signal, load_switch_state, manage_switches, now_secs,
+    online_via_ping, pc_ips_path, run_cycle_online, save_pc_ips, save_source_signal,
+    save_switch_state, source_signal_path, switch_state_path, PcState, PcSwitchState,
 };
+use clonesvc::ping::{next_delay_ms, ping_cycle, PingState};
 use clonesvc::truenas::{TrueNasApi, WsTrueNas};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -310,44 +311,48 @@ async fn main() {
         }
     });
 
-    // Monitor: apply deferred switches when an online PC disconnects (reboots),
-    // so the running game isn't disturbed; the PC picks up the new clone on boot.
+    // Monitor: ClubFoundry-style adaptive ICMP liveness. A continuous ping loop
+    // over the tracked PCs: normal cadence 3s, dropping to 100ms the moment a PC
+    // shows its first failed ping; after 5 consecutive failures (~500ms of loss)
+    // the PC is confirmed down and its deferred switch fires. The iSCSI session
+    // is not used: SCST keeps a dead session open through a reboot.
     let mon_host = cfg.truenas_host.clone();
     let mon_key = cfg.truenas_api_key.clone();
     let mon_deferred = deferred.clone();
     tokio::spawn(async move {
         let api = WsTrueNas::new(&mon_host, &mon_key);
         let sp = switch_state_path();
+        let ip_path = pc_ips_path();
+        let mut ping_states: std::collections::HashMap<String, PingState> = std::collections::HashMap::new();
         info!("switch monitor started");
         loop {
-            // Wake on a TrueNAS collection_update event, or after 5s as a
-            // fallback. The fallback cadence must be shorter than a reboot
-            // window (~20-60s) so a fast reboot is still caught by the ICMP
-            // liveness probe; sessions carry no event and no login time.
-            tokio::select! {
-                _ = api.wait_event() => {}
-                _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => {}
-            }
             let snapshot: std::collections::HashMap<String, PcSwitchState> = mon_deferred.read().await.clone();
             if !snapshot.is_empty() {
-                // Liveness via ICMP ping for the tracked PCs (ClubFoundry
-                // host-liveness). The iSCSI session is not used: SCST keeps a
-                // dead session open through a reboot, so it cannot distinguish an
-                // online PC from a rebooting one.
                 let pcs: Vec<String> = snapshot.keys().cloned().collect();
-                let online = online_via_ping(&api, &pcs, &pc_ips_path()).await;
-                let offline_deferred: Vec<String> = snapshot
-                    .keys()
-                    .filter(|k| !online.iter().any(|o| o.eq_ignore_ascii_case(k)))
+                // Harvest each PC's IP from active iSCSI sessions into the
+                // persisted map; a PC whose session has dropped keeps its last IP.
+                let mut ips = load_pc_ips(&ip_path);
+                for (name, ip) in api.iscsi_session_ips().await {
+                    if !ip.is_empty() {
+                        ips.insert(name.to_lowercase(), ip);
+                    }
+                }
+                save_pc_ips(&ip_path, &ips);
+                // Adaptive liveness: confirmed-down PCs (fail threshold reached).
+                let down = ping_cycle(&pcs, &ips, &mut ping_states).await;
+                let online: Vec<String> = pcs
+                    .iter()
+                    .filter(|p| !down.iter().any(|d| d.eq_ignore_ascii_case(p)))
                     .cloned()
                     .collect();
                 info!(
-                    "monitor tick: online=[{}] deferred={} offline_deferred=[{}]",
+                    "monitor tick: online=[{}] deferred={} offline=[{}]",
                     online.join(","),
                     snapshot.len(),
-                    offline_deferred.join(",")
+                    down.join(",")
                 );
                 let targets = discover_targets(&api).await;
+                let tracked: std::collections::HashSet<String> = snapshot.keys().cloned().collect();
                 let mut store = snapshot;
                 let changed = manage_switches(&api, &mut store, &online, &targets, now_secs()).await;
                 if !changed.is_empty() {
@@ -356,6 +361,14 @@ async fn main() {
                     save_switch_state(&sp, &d);
                     info!("monitor: applied switches/verify/rollback for {}", changed.join(", "));
                 }
+                // Stop tracking PCs that are no longer managed.
+                ping_states.retain(|k, _| tracked.contains(k));
+            }
+            // Adaptive cadence: rapid while any PC is in rapid mode, else normal.
+            let delay = next_delay_ms(&ping_states);
+            tokio::select! {
+                _ = api.wait_event() => {}
+                _ = tokio::time::sleep(std::time::Duration::from_millis(delay)) => {}
             }
         }
     });
