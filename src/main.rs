@@ -300,8 +300,8 @@ async fn main() {
                     .cloned()
                     .collect();
                 info!(
-                    "monitor tick: online={} deferred={} offline_deferred=[{}]",
-                    online.len(),
+                    "monitor tick: online=[{}] deferred={} offline_deferred=[{}]",
+                    online.join(","),
                     snapshot.len(),
                     offline_deferred.join(",")
                 );
@@ -315,7 +315,7 @@ async fn main() {
                     info!("monitor: applied switches/verify/rollback for {}", changed.join(", "));
                 }
             }
-            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            tokio::time::sleep(std::time::Duration::from_secs(10)).await;
         }
     });
 
