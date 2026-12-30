@@ -164,6 +164,26 @@ async fn main() {
             {
                 let mut s = st_status.write().await;
                 s.available_pcs = available;
+                // Populate the PC×LUN table from the current targets so it shows
+                // the live clone per PC even when a cycle is gated (master
+                // unchanged). The version is the clone leaf currently attached.
+                s.pcs = all_targets
+                    .iter()
+                    .filter(|t| {
+                        let disk = t.extent_disk.trim_start_matches("zvol/");
+                        !disk.eq_ignore_ascii_case(&source)
+                    })
+                    .map(|t| {
+                        let leaf = t
+                            .extent_disk
+                            .trim_start_matches("zvol/")
+                            .rsplit('/')
+                            .next()
+                            .unwrap_or("")
+                            .to_string();
+                        PcStatus { name: t.name.clone(), version: Some(leaf) }
+                    })
+                    .collect();
             }
             // Active-PC detection (ClubFoundry): only create clones for PCs that
             // have an iSCSI session now or have EVER had one. A spare machine with
