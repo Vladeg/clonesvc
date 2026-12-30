@@ -24,6 +24,9 @@ struct RunStatus {
     last_cycle: Option<CycleInfo>,
     last_error: Option<String>,
     pcs: Vec<PcStatus>,
+    /// All computers discovered on TrueNAS (targets + initiators), for the
+    /// settings checkbox list. Sorted, de-duplicated.
+    available_pcs: Vec<String>,
 }
 
 #[derive(Clone, serde::Serialize)]
@@ -114,32 +117,50 @@ async fn main() {
         let api = ReqwestTrueNas::new(&host, &key);
         let mut pc_states: Vec<PcState> = Vec::new();
         loop {
-            let (source, interval, cleanup, exclude) = {
+            let (source, interval, cleanup, managed) = {
                 let c = st.read().await;
                 (
                     c.source_zvol.clone(),
                     c.interval_minutes,
                     c.cleanup_enabled,
-                    c.exclude_targets.clone(),
+                    c.managed_pcs.clone(),
                 )
             };
+            // a PC is managed when managed_pcs is empty (all) or lists it.
+            let is_managed = |name: &str| {
+                managed.is_empty() || managed.iter().any(|m| m.eq_ignore_ascii_case(name))
+            };
             let all_targets = discover_targets(&api).await;
+            let raw_pcs = discover_pcs(&api).await;
+            // all discovered computers (targets + initiators) for the settings checkbox list.
+            let mut available: Vec<String> = Vec::new();
+            let mut seen = std::collections::HashSet::new();
+            for t in &all_targets {
+                if seen.insert(t.name.to_lowercase()) {
+                    available.push(t.name.clone());
+                }
+            }
+            for p in &raw_pcs {
+                if seen.insert(p.to_lowercase()) {
+                    available.push(p.clone());
+                }
+            }
+            available.sort();
+            {
+                let mut s = st_status.write().await;
+                s.available_pcs = available;
+            }
             let targets: Vec<_> = all_targets
                 .iter()
                 .filter(|t| {
                     // skip the master target: its extent points directly at the source zvol
                     // (a clone target's extent points at a cln-* / *_Clone instead).
                     let disk = t.extent_disk.trim_start_matches("zvol/");
-                    !disk.eq_ignore_ascii_case(&source)
-                        && !exclude.iter().any(|e| e.eq_ignore_ascii_case(&t.name))
+                    !disk.eq_ignore_ascii_case(&source) && is_managed(&t.name)
                 })
                 .cloned()
                 .collect();
-            let pcs: Vec<String> = discover_pcs(&api)
-                .await
-                .into_iter()
-                .filter(|p| !exclude.iter().any(|e| e.eq_ignore_ascii_case(p)))
-                .collect();
+            let pcs: Vec<String> = raw_pcs.into_iter().filter(|p| is_managed(p)).collect();
             if targets.is_empty() && pcs.is_empty() {
                 tracing::warn!("no iSCSI targets and no initiators; skipping cycle");
                 tokio::time::sleep(std::time::Duration::from_secs(interval.max(1) as u64 * 60)).await;
@@ -171,14 +192,13 @@ async fn main() {
             }
 
             // run cycle on all targets (re-discover to include newly created),
-            // applying the same master/exclude filter so the master is not cloned.
+            // applying the same master/managed filter so the master is not cloned.
             let targets: Vec<_> = discover_targets(&api)
                 .await
                 .into_iter()
                 .filter(|t| {
                     let disk = t.extent_disk.trim_start_matches("zvol/");
-                    !disk.eq_ignore_ascii_case(&source)
-                        && !exclude.iter().any(|e| e.eq_ignore_ascii_case(&t.name))
+                    !disk.eq_ignore_ascii_case(&source) && is_managed(&t.name)
                 })
                 .collect();
             match run_cycle(&api, &source, &targets, &snap_name).await {
@@ -247,7 +267,7 @@ async fn main() {
 
 async fn dashboard() -> Html<&'static str> {
     Html(r#"<!doctype html><html lang="ru"><head><meta charset="utf-8"><title>Clone Service</title>
-<style>body{font-family:sans-serif;margin:2rem;max-width:760px}table{border-collapse:collapse;width:100%}td,th{border:1px solid #ccc;padding:6px;text-align:left}tr:nth-child(even){background:#f7f7f7}.err{color:#b000}label{display:block;margin:.6rem 0 .2rem}input{padding:4px}</style>
+<style>body{font-family:sans-serif;margin:2rem;max-width:760px}table{border-collapse:collapse;width:100%}td,th{border:1px solid #ccc;padding:6px;text-align:left}tr:nth-child(even){background:#f7f7f7}.err{color:#b000}label{display:block;margin:.6rem 0 .2rem}input{padding:4px}fieldset{border:1px solid #ccc;margin:.6rem 0;padding:.6rem}fieldset label{display:inline-block;margin:4px 12px 4px 0}</style>
 </head><body>
 <h1>Clone Service</h1>
 <p>Статус обновляется автоматически.</p>
@@ -259,11 +279,24 @@ async fn dashboard() -> Html<&'static str> {
 <form id="cfg">
 <label>Интервал (минуты)<input name="interval_minutes" type="number" min="1"></label>
 <label>Источник (ZVOL)<input name="source_zvol"></label>
-<label>Исключить таргеты (через запятую)<input name="exclude_targets"></label>
+<fieldset><legend>Ручное создание — отметить нужные ПК</legend><div id="pc-list">загрузка…</div></fieldset>
 <label><input name="cleanup_enabled" type="checkbox"> Очистка старых версий</label>
 <button type="submit">Сохранить</button> <span id="save-msg"></span>
 </form>
 <script>
+let managedSet=new Set();
+let lastAvail='';
+function renderPcList(available){
+  const box=document.getElementById('pc-list'); box.innerHTML='';
+  if(!available.length){ box.textContent='нет обнаруженных ПК'; return; }
+  available.forEach(name=>{
+    const label=document.createElement('label');
+    const cb=document.createElement('input'); cb.type='checkbox'; cb.value=name;
+    cb.checked=managedSet.has(name.toLowerCase());
+    label.appendChild(cb); label.appendChild(document.createTextNode(' '+name));
+    box.appendChild(label);
+  });
+}
 async function refresh(){
   try{
     const r=await fetch('/api/status'); const s=await r.json();
@@ -273,25 +306,32 @@ async function refresh(){
     if(s.last_error) html+=` <span class="err">Ошибка: ${s.last_error}</span>`;
     if(s.memory_kb) html+=`<br>Память: ${(s.memory_kb/1024).toFixed(1)} МБ`;
     document.getElementById('status').innerHTML=html;
+    const pcs=(s.pcs||[]).slice().sort((a,b)=>a.name.localeCompare(b.name));
     const tb=document.querySelector('#pcs tbody'); tb.innerHTML='';
-    (s.pcs||[]).forEach(p=>{ const tr=document.createElement('tr'); tr.innerHTML=`<td>${p.name}</td><td>${p.version||'—'}</td>`; tb.appendChild(tr); });
+    pcs.forEach(p=>{ const tr=document.createElement('tr'); tr.innerHTML=`<td>${p.name}</td><td>${p.version||'—'}</td>`; tb.appendChild(tr); });
+    const avail=(s.available_pcs||[]);
+    const key=avail.join(',');
+    if(key!==lastAvail){ lastAvail=key; renderPcList(avail.slice().sort((a,b)=>a.localeCompare(b))); }
   }catch(e){ document.getElementById('status').innerHTML='<span class="err">'+e+'</span>'; }
 }
 async function loadCfg(){
   const r=await fetch('/api/config'); const c=await r.json();
   document.querySelector('[name=interval_minutes]').value=c.interval_minutes;
   document.querySelector('[name=source_zvol]').value=c.source_zvol;
-  document.querySelector('[name=exclude_targets]').value=(c.exclude_targets||[]).join(', ');
   document.querySelector('[name=cleanup_enabled]').checked=!!c.cleanup_enabled;
+  managedSet=new Set((c.managed_pcs||[]).map(s=>s.toLowerCase()));
+  const s=await (await fetch('/api/status')).json();
+  renderPcList((s.available_pcs||[]).slice().sort((a,b)=>a.localeCompare(b)));
 }
 document.getElementById('cfg').addEventListener('submit',async ev=>{
   ev.preventDefault();
   const f=ev.target;
+  const checked=[...document.querySelectorAll('#pc-list input:checked')].map(cb=>cb.value);
   const body={ interval_minutes:+f.interval_minutes.value, source_zvol:f.source_zvol.value,
-    exclude_targets:f.exclude_targets.value.split(',').map(s=>s.trim()).filter(Boolean),
-    cleanup_enabled:f.cleanup_enabled.checked };
+    managed_pcs:checked, cleanup_enabled:f.cleanup_enabled.checked };
   const r=await fetch('/api/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
   document.getElementById('save-msg').textContent=r.ok?'сохранено':'ошибка';
+  if(r.ok){ managedSet=new Set(checked.map(s=>s.toLowerCase())); }
 });
 loadCfg(); refresh(); setInterval(refresh,5000);
 </script>
@@ -317,27 +357,37 @@ async fn get_config(State(ws): State<WebState>) -> Json<Config> {
     Json(c)
 }
 
-/// Apply a config update from the web UI: validate, persist to the config file,
-/// and update the live state so the scheduler picks it up. The API key and port
-/// are preserved (key is secret, port is fixed by the container).
+/// Apply a partial config update from the web UI: merge the provided fields into
+/// the live config, validate, persist, and let the scheduler pick it up. Only the
+/// fields present in the body are changed; the API key and port are preserved.
 async fn post_config(
     State(ws): State<WebState>,
-    Json(mut new): Json<Config>,
+    Json(body): Json<serde_json::Value>,
 ) -> axum::http::StatusCode {
     let mut cur = ws.config.write().await;
-    if new.truenas_api_key.is_empty() || new.truenas_api_key == "********" {
-        new.truenas_api_key = cur.truenas_api_key.clone();
+    if let Some(v) = body.get("interval_minutes").and_then(|x| x.as_u64()) {
+        cur.interval_minutes = v as u32;
     }
-    new.port = cur.port;
-    if let Err(e) = new.validate() {
+    if let Some(v) = body.get("source_zvol").and_then(|x| x.as_str()) {
+        cur.source_zvol = v.to_string();
+    }
+    if let Some(v) = body.get("cleanup_enabled").and_then(|x| x.as_bool()) {
+        cur.cleanup_enabled = v;
+    }
+    if let Some(v) = body.get("managed_pcs").and_then(|x| x.as_array()) {
+        cur.managed_pcs = v
+            .iter()
+            .filter_map(|x| x.as_str().map(|s| s.to_string()))
+            .collect();
+    }
+    if let Err(e) = cur.validate() {
         tracing::warn!("config validate failed: {e}");
         return axum::http::StatusCode::BAD_REQUEST;
     }
-    if let Err(e) = new.save(&ws.config_path) {
+    if let Err(e) = cur.save(&ws.config_path) {
         tracing::warn!("config save failed: {e}");
         return axum::http::StatusCode::INTERNAL_SERVER_ERROR;
     }
-    *cur = new;
     axum::http::StatusCode::OK
 }
 

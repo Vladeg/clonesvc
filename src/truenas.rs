@@ -280,11 +280,14 @@ impl TrueNasApi for ReqwestTrueNas {
                         a.iter()
                             .filter_map(|s| {
                                 let id = s["id"].as_str().unwrap_or("").to_string();
-                                // snapshot name: from "name", else derive from "id" (dataset@snap).
-                                let name = s["name"]
+                                // short snapshot name: prefer "snapshot_name", else derive
+                                // from "id" (dataset@snap). NOTE: the "name" field is the
+                                // full path, not the short name.
+                                let name = s["snapshot_name"]
                                     .as_str()
                                     .map(|n| n.to_string())
-                                    .or_else(|| id.rsplit_once('@').map(|(_, n)| n.to_string()))?;
+                                    .or_else(|| id.rsplit_once('@').map(|(_, n)| n.to_string()))
+                                    .or_else(|| s["name"].as_str().map(|n| n.to_string()))?;
                                 Some(Snapshot { id, name })
                             })
                             .collect()
