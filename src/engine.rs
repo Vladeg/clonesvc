@@ -1,5 +1,4 @@
-use crate::config::Config;
-use crate::truenas::TrueNasApi;
+use crate::truenas::{IscsiTarget, TrueNasApi};
 
 #[derive(Debug, PartialEq)]
 pub struct CycleResult {
@@ -7,33 +6,34 @@ pub struct CycleResult {
     pub cloned_pcs: usize,
 }
 
-/// Один цикл обновления: снапшот мастера → для каждого ПК клон + iSCSI-цепочка
-/// (extent → target → targetextent). Переключение при ребуте и очистку старых
-/// версий добавим следующих stage-ами; здесь базовый цикл.
+/// Discover PCs from existing iSCSI targets on TrueNAS (no manual PC list needed).
+pub async fn discover_targets(api: &dyn TrueNasApi) -> Vec<IscsiTarget> {
+    api.iscsi_target_list().await
+}
+
+/// Один цикл: снапшот мастера → для каждого найденного таргета клон + переключение
+/// его экстента на новый клон (switch). Идемпотентен: переиспользует существующий
+/// снапшот. НИЧЕГО не удаляет — очистка отдельная, по флагу.
 pub async fn run_cycle(
     api: &dyn TrueNasApi,
-    cfg: &Config,
+    source_zvol: &str,
+    targets: &[IscsiTarget],
     snapshot_name: &str,
 ) -> Result<CycleResult, String> {
-    // Идемпотентность (ub-mode): если снапшот с таким именем уже есть —
-    // переиспользуем его, повторный запуск не плодит дубли.
-    let existing = api.snapshot_list(&cfg.source_zvol).await;
+    let existing = api.snapshot_list(source_zvol).await;
     let snap = match existing.iter().find(|s| s.name == snapshot_name) {
         Some(s) => s.clone(),
-        None => api.snapshot_create(&cfg.source_zvol, snapshot_name).await?,
+        None => api.snapshot_create(source_zvol, snapshot_name).await?,
     };
-    for pc in &cfg.pcs {
-        let clone_dst = format!("Games/cln-{}", pc.name);
+    for t in targets {
+        let clone_dst = format!("Games/cln-{}", t.name);
         api.snapshot_clone(&snap.id, &clone_dst).await?;
-        let ext = api
-            .extent_create(&format!("ext-{}", pc.name), &format!("zvol/{clone_dst}"))
-            .await?;
-        let tgt = api.target_create(&format!("trg-{}", pc.name)).await?;
-        api.targetextent_create(tgt.id, ext.id, 0).await?;
+        // switch: re-point this target's extent to the new clone
+        api.extent_update_disk(t.extent_id, &format!("zvol/{clone_dst}")).await?;
     }
     Ok(CycleResult {
         snapshot_name: snap.name,
-        cloned_pcs: cfg.pcs.len(),
+        cloned_pcs: targets.len(),
     })
 }
 
@@ -44,9 +44,8 @@ pub struct PcState {
     pub current_version: Option<String>,
 }
 
-/// Удалить снапшоты мастера, которые ни один ПК не использует сейчас.
-/// Снапшот, на котором стоит хоть один ПК (current_version), остаётся;
-/// свободные удаляются. Это и есть «чистка старых версий по использованию».
+/// Очистка (опциональная, по флагу): удалить снапшоты мастера, которые ни один
+/// ПК не использует сейчас. По умолчанию не вызывается — старые остаются.
 pub async fn cleanup_unused(
     api: &dyn TrueNasApi,
     dataset: &str,
@@ -71,54 +70,54 @@ pub async fn cleanup_unused(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{Config, Pc};
     use crate::truenas::{MockTrueNas, Snapshot};
 
+    fn two_targets() -> Vec<IscsiTarget> {
+        vec![
+            IscsiTarget { id: 1, name: "pc1".into(), iqn: "iqn.pc1".into(), extent_id: 10, extent_disk: "zvol/old1".into() },
+            IscsiTarget { id: 2, name: "pc2".into(), iqn: "iqn.pc2".into(), extent_id: 20, extent_disk: "zvol/old2".into() },
+        ]
+    }
+
     #[tokio::test]
-    async fn cycle_creates_snapshot_and_per_pc_chain() {
-        let mut cfg = Config::default();
-        cfg.pcs.push(Pc { name: "pc1".into(), iqn: "iqn.pc1".into() });
-        cfg.pcs.push(Pc { name: "pc2".into(), iqn: "iqn.pc2".into() });
+    async fn cycle_creates_snapshot_and_switches_each_target() {
         let m = MockTrueNas::default();
-        let res = run_cycle(&m, &cfg, "snp-test").await.unwrap();
+        let res = run_cycle(&m, "Games/zvolnew", &two_targets(), "snp-test").await.unwrap();
         assert_eq!(res.snapshot_name, "snp-test");
         assert_eq!(res.cloned_pcs, 2);
 
         let calls = m.calls.lock().unwrap();
-        // snapshot_list + snapshot_create + (clone + extent + target + targetextent) * 2 = 2 + 8 = 10
-        assert_eq!(calls.len(), 10);
+        // snapshot_list + snapshot_create + (snapshot_clone + extent_update_disk) * 2 = 2 + 4 = 6
+        assert_eq!(calls.len(), 6);
         assert!(calls[0].contains("snapshot_list"));
         assert!(calls[1].contains("snapshot_create"));
         assert!(calls[2].contains("snapshot_clone"));
-        assert!(calls.iter().any(|c| c.contains("extent_create")));
-        assert!(calls.iter().any(|c| c.contains("target_create")));
-        assert!(calls.iter().any(|c| c.contains("targetextent_create")));
+        assert!(calls[3].contains("extent_update_disk"));
+        // переключение указало на новый клон
+        assert!(calls.iter().any(|c| c.contains("extent_update_disk e10 -> zvol/Games/cln-pc1")));
+        assert!(calls.iter().any(|c| c.contains("extent_update_disk e20 -> zvol/Games/cln-pc2")));
     }
 
     #[tokio::test]
     async fn cycle_is_idempotent_reuses_existing_snapshot() {
-        let mut cfg = Config::default();
-        cfg.pcs.push(Pc { name: "pc1".into(), iqn: "iqn.pc1".into() });
         let m = MockTrueNas::default();
-        // снапшот уже существует — повторный запуск не должен создавать новый
-        *m.snapshots.lock().unwrap() = vec![Snapshot { id: "Games/zvolnew@snp-dup".into(), name: "snp-dup".into() }];
-        let res = run_cycle(&m, &cfg, "snp-dup").await.unwrap();
+        *m.snapshots.lock().unwrap() =
+            vec![Snapshot { id: "Games/zvolnew@snp-dup".into(), name: "snp-dup".into() }];
+        let res = run_cycle(&m, "Games/zvolnew", &two_targets(), "snp-dup").await.unwrap();
         assert_eq!(res.snapshot_name, "snp-dup");
         let calls = m.calls.lock().unwrap();
-        assert!(!calls.iter().any(|c| c.contains("snapshot_create")), "повторный запуск не должен плодить снапшот");
-        // но клон + iSCSI-цепочка для ПК выполнены
+        assert!(!calls.iter().any(|c| c.contains("snapshot_create")), "повторный запуск не плодит снапшот");
         assert!(calls.iter().any(|c| c.contains("snapshot_clone")));
-        assert!(calls.iter().any(|c| c.contains("targetextent_create")));
+        assert!(calls.iter().any(|c| c.contains("extent_update_disk")));
     }
 
     #[tokio::test]
-    async fn cycle_with_no_pcs_only_snapshots() {
-        let cfg = Config::default(); // pcs пуст
+    async fn cycle_with_no_targets_only_snapshots() {
         let m = MockTrueNas::default();
-        let res = run_cycle(&m, &cfg, "snp-x").await.unwrap();
+        let res = run_cycle(&m, "Games/zvolnew", &[], "snp-x").await.unwrap();
         assert_eq!(res.cloned_pcs, 0);
         let calls = m.calls.lock().unwrap();
-        // snapshot_list + snapshot_create, без iSCSI-цепочки (ПК нет)
+        // snapshot_list + snapshot_create, без клонов/переключений
         assert_eq!(calls.len(), 2);
     }
 
@@ -152,5 +151,14 @@ mod tests {
         ];
         let deleted = cleanup_unused(&m, "Games/zvolnew", &states).await.unwrap();
         assert!(deleted.is_empty());
+    }
+
+    #[tokio::test]
+    async fn discover_targets_returns_listed() {
+        let m = MockTrueNas::default();
+        *m.targets.lock().unwrap() = two_targets();
+        let found = discover_targets(&m).await;
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].name, "pc1");
     }
 }

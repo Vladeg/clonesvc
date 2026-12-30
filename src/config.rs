@@ -17,6 +17,9 @@ pub struct Config {
     pub pcs: Vec<Pc>,
     pub auto_update: bool,
     pub update_window: Option<String>,
+    /// Автоматически удалять старые снапшоты/клоны, которые ни один ПК не использует.
+    /// По умолчанию выключено — старые_objects остаются, пока не удалены вручную.
+    pub cleanup_enabled: bool,
 }
 
 impl Default for Config {
@@ -30,6 +33,7 @@ impl Default for Config {
             pcs: Vec::new(),
             auto_update: true,
             update_window: Some("00:00-05:00".to_string()),
+            cleanup_enabled: false,
         }
     }
 }

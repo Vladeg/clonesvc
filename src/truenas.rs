@@ -33,6 +33,16 @@ pub struct TargetExtent {
     pub lunid: i64,
 }
 
+/// discovered iSCSI target with its current extent (what the PC sees now)
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct IscsiTarget {
+    pub id: i64,
+    pub name: String,
+    pub iqn: String,
+    pub extent_id: i64,
+    pub extent_disk: String,
+}
+
 /// Абстракция TrueNAS API — движок (engine) зависит от неё, а не от HTTP.
 /// В тестах подставляется MockTrueNas; в проде — ReqwestTrueNas (следующий stage).
 #[async_trait::async_trait]
@@ -45,6 +55,10 @@ pub trait TrueNasApi: Send + Sync {
     async fn extent_create(&self, name: &str, disk: &str) -> Result<Extent, String>;
     async fn target_create(&self, name: &str) -> Result<Target, String>;
     async fn targetextent_create(&self, target: i64, extent: i64, lunid: i64) -> Result<TargetExtent, String>;
+    /// list existing iSCSI targets with their current extent (PC discovery)
+    async fn iscsi_target_list(&self) -> Vec<IscsiTarget>;
+    /// re-point an existing extent's backing ZVOL to a new clone (switch)
+    async fn extent_update_disk(&self, extent_id: i64, disk: &str) -> Result<(), String>;
 }
 
 /// Mock для тестов engine: фиксирует вызовы, возвращает правдоподобные значения.
@@ -52,6 +66,7 @@ pub trait TrueNasApi: Send + Sync {
 pub struct MockTrueNas {
     pub calls: std::sync::Mutex<Vec<String>>,
     pub snapshots: std::sync::Mutex<Vec<Snapshot>>,
+    pub targets: std::sync::Mutex<Vec<IscsiTarget>>,
 }
 
 impl MockTrueNas {
@@ -94,6 +109,14 @@ impl TrueNasApi for MockTrueNas {
         self.log(&format!("targetextent_create t{target} e{extent} l{lunid}"));
         Ok(TargetExtent { id: 1, target, extent, lunid })
     }
+    async fn iscsi_target_list(&self) -> Vec<IscsiTarget> {
+        self.log("iscsi_target_list");
+        self.targets.lock().unwrap().clone()
+    }
+    async fn extent_update_disk(&self, extent_id: i64, disk: &str) -> Result<(), String> {
+        self.log(&format!("extent_update_disk e{extent_id} -> {disk}"));
+        Ok(())
+    }
 }
 
 /// Конкретный HTTP-клиент к TrueNAS API v2 (`/api/v2.0`, Bearer по API-ключу).
@@ -135,6 +158,16 @@ impl ReqwestTrueNas {
         self.client
             .delete(format!("{}{}", self.base, path))
             .bearer_auth(&self.api_key)
+            .send()
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    async fn put_json(&self, path: &str, body: &serde_json::Value) -> Result<reqwest::Response, String> {
+        self.client
+            .put(format!("{}{}", self.base, path))
+            .bearer_auth(&self.api_key)
+            .json(body)
             .send()
             .await
             .map_err(|e| e.to_string())
@@ -224,6 +257,43 @@ impl TrueNasApi for ReqwestTrueNas {
             extent,
             lunid,
         })
+    }
+
+    async fn iscsi_target_list(&self) -> Vec<IscsiTarget> {
+        let targets: Vec<serde_json::Value> = match self.get("/iscsi/target").await {
+            Ok(r) => r.json().await.unwrap_or_default(),
+            Err(_) => return Vec::new(),
+        };
+        let extents: Vec<serde_json::Value> = match self.get("/iscsi/extent").await {
+            Ok(r) => r.json().await.unwrap_or_default(),
+            Err(_) => Vec::new(),
+        };
+        let tes: Vec<serde_json::Value> = match self.get("/iscsi/targetextent").await {
+            Ok(r) => r.json().await.unwrap_or_default(),
+            Err(_) => Vec::new(),
+        };
+        let mut out = Vec::new();
+        for t in &targets {
+            let tid = t["id"].as_i64().unwrap_or(0);
+            let name = t["name"].as_str().unwrap_or("").to_string();
+            let iqn = t["iqn"].as_str().unwrap_or("").to_string();
+            let te = tes.iter().find(|x| x["target"].as_i64() == Some(tid));
+            let eid = te.and_then(|x| x["extent"].as_i64()).unwrap_or(0);
+            let disk = extents
+                .iter()
+                .find(|e| e["id"].as_i64() == Some(eid))
+                .and_then(|e| e["disk"].as_str())
+                .unwrap_or("")
+                .to_string();
+            out.push(IscsiTarget { id: tid, name, iqn, extent_id: eid, extent_disk: disk });
+        }
+        out
+    }
+
+    async fn extent_update_disk(&self, extent_id: i64, disk: &str) -> Result<(), String> {
+        let body = serde_json::json!({ "disk": disk });
+        self.put_json(&format!("/iscsi/extent/{extent_id}"), &body).await?;
+        Ok(())
     }
 }
 
