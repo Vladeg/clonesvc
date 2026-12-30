@@ -217,10 +217,15 @@ async fn main() {
                     !disk.eq_ignore_ascii_case(&source) && is_managed(&t.name)
                 })
                 .collect();
-            match run_cycle_online(&api, &source, &targets, &snap_name).await {
+            let online = api.iscsi_online_targets().await;
+            match run_cycle_online(&api, &source, &targets, &snap_name, &online).await {
                 Ok(updates) => {
                     let switched = updates.iter().filter(|(_, s)| s.status == "switched").count();
-                    info!("cycle ok: snapshot={} switched={}", snap_name, switched);
+                    let deferred = updates.iter().filter(|(_, s)| s.status == "deferred").count();
+                    info!(
+                        "cycle ok: snapshot={} switched={} deferred={}",
+                        snap_name, switched, deferred
+                    );
                     write_version(&sp, version);
                     // merge per-PC switch states into the persistent store.
                     {
@@ -239,7 +244,7 @@ async fn main() {
                         let mut s = st_status.write().await;
                         s.last_cycle = Some(CycleInfo {
                             snapshot: snap_name.clone(),
-                            cloned_pcs: switched,
+                            cloned_pcs: switched + deferred,
                             at: now_secs(),
                         });
                         s.last_error = None;
