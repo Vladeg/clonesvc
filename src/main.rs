@@ -130,6 +130,10 @@ async fn main() {
     let st_deferred = deferred.clone();
     let host = cfg.truenas_host.clone();
     let key = cfg.truenas_api_key.clone();
+    // After a program update (container restart) do not mint a new clone on
+    // startup: the first cycle is skipped, so new versions appear only on the
+    // schedule or via manual create. Fresh install (no signal yet) is exempt.
+    let mut skip_first_cycle = std::path::Path::new(&source_signal_path()).exists();
 
     tokio::spawn(async move {
         let api = WsTrueNas::new(&host, &key);
@@ -258,6 +262,19 @@ async fn main() {
             }
             if targets.is_empty() && pcs.is_empty() {
                 tracing::warn!("no iSCSI targets and no initiators; skipping cycle");
+                let notified = st_notify.notified();
+                tokio::pin!(notified);
+                tokio::select! {
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(interval.max(1) as u64 * 60)) => {}
+                    _ = &mut notified => {}
+                }
+                continue;
+            }
+            // Program-update guard: the first cycle after a restart mints no
+            // new clone; updates happen on schedule or manually instead.
+            if skip_first_cycle {
+                skip_first_cycle = false;
+                info!("restart: skipping first cycle (no new clones on startup)");
                 let notified = st_notify.notified();
                 tokio::pin!(notified);
                 tokio::select! {
