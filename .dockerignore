@@ -1,0 +1,7 @@
+/target
+.git
+.gitignore
+*.log
+config.json
+PLAN.md
+JOURNAL.md
