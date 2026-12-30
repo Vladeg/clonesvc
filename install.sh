@@ -8,7 +8,7 @@ set -e
 
 echo "=== clonesvc install ==="
 printf "TrueNAS API key: "
-read API_KEY < /dev/tty
+read API_KEY
 
 DIR="${CLONESVC_DIR:-/mnt/Games/clonesvc}"
 mkdir -p "$DIR"
