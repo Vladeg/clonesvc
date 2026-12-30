@@ -13,7 +13,7 @@ set -eu
 
 SOURCE_ZVOL="${SOURCE_ZVOL:-Games/zvolnew}"
 INTERVAL_MINUTES="${INTERVAL_MINUTES:-360}"
-CLEANUP_ENABLED="${CLEANUP_ENABLED:-false}"
+CLEANUP_ENABLED="${CLEANUP_ENABLED:-true}"
 DIR="${CLONESVC_DIR:-/mnt/Games/clonesvc}"
 
 # --- API-ключ: env > существующий .env > запрос ---

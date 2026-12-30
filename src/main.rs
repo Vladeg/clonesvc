@@ -77,9 +77,9 @@ async fn main() {
                     c.exclude_targets.clone(),
                 )
             };
-            let targets: Vec<_> = discover_targets(&api)
-                .await
-                .into_iter()
+            let all_targets = discover_targets(&api).await;
+            let targets: Vec<_> = all_targets
+                .iter()
                 .filter(|t| {
                     // skip the master target: its extent points directly at the source zvol
                     // (a clone target's extent points at a cln-* / *_Clone instead).
@@ -87,6 +87,7 @@ async fn main() {
                     !disk.eq_ignore_ascii_case(&source)
                         && !exclude.iter().any(|e| e.eq_ignore_ascii_case(&t.name))
                 })
+                .cloned()
                 .collect();
             let pcs: Vec<String> = discover_pcs(&api)
                 .await
@@ -112,7 +113,8 @@ async fn main() {
             }
 
             // auto-create missing iSCSI targets for PCs that have none
-            let existing_names: Vec<String> = targets.iter().map(|t| t.name.clone()).collect();
+            // (check against ALL targets incl. master, so the master isn't duplicated)
+            let existing_names: Vec<String> = all_targets.iter().map(|t| t.name.clone()).collect();
             match ensure_targets(&api, &source, &pcs, &existing_names, &snap_id).await {
                 Ok(created) => {
                     if !created.is_empty() {

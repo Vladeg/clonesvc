@@ -66,6 +66,9 @@ impl Config {
                     c.interval_minutes = i;
                 }
             }
+            if let Ok(v) = std::env::var("CLEANUP_ENABLED") {
+                c.cleanup_enabled = v.eq_ignore_ascii_case("true") || v == "1";
+            }
             c
         };
         if let Ok(v) = std::env::var("TRUENAS_API_KEY") {
