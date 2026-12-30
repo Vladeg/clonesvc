@@ -291,6 +291,13 @@ async fn main() {
         let sp = switch_state_path();
         info!("switch monitor started");
         loop {
+            // Event-driven trigger (ClubFoundry-style): wake on a TrueNAS
+            // collection_update event, or after 30s as a fallback so a missed
+            // event doesn't stall the switch.
+            tokio::select! {
+                _ = api.wait_event() => {}
+                _ = tokio::time::sleep(std::time::Duration::from_secs(30)) => {}
+            }
             let online = api.iscsi_online_targets().await;
             let snapshot: std::collections::HashMap<String, PcSwitchState> = mon_deferred.read().await.clone();
             if !snapshot.is_empty() {
@@ -315,7 +322,6 @@ async fn main() {
                     info!("monitor: applied switches/verify/rollback for {}", changed.join(", "));
                 }
             }
-            tokio::time::sleep(std::time::Duration::from_secs(10)).await;
         }
     });
 

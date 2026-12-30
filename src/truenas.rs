@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct SystemInfo {
@@ -525,91 +526,69 @@ impl TrueNasApi for ReqwestTrueNas {
 }
 
 /// WebSocket JSON-RPC client for the TrueNAS API (`/api/current`). Works on
-/// TrueNAS 25.04+ (REST still present) and 27+ (REST removed; WebSocket is the
-/// only API). `params` is a flat array of positional args, matching the
-/// truenas_api_client convention. One persistent connection, serialized calls,
-/// reconnect on error.
+/// TrueNAS 25.04+ and 27+ (REST removed). One persistent connection owned by a
+/// reader task: responses are matched by id, `collection_update` notifications
+/// fire an event signal (event-driven, no polling). `params` is a flat array of
+/// positional args (truenas_api_client convention).
 pub struct WsTrueNas {
-    url: String,
-    api_key: String,
-    conn: tokio::sync::Mutex<Option<WsConn>>,
+    tx: tokio::sync::mpsc::Sender<WsCmd>,
+    /// Fired on every `collection_update` notification (event-driven trigger).
+    events: Arc<tokio::sync::Notify>,
+}
+
+enum WsCmd {
+    Call {
+        method: String,
+        params: serde_json::Value,
+        reply: tokio::sync::oneshot::Sender<Result<serde_json::Value, String>>,
+    },
 }
 
 struct WsConn {
     ws: tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
     next_id: u64,
+    pending: std::collections::HashMap<u64, tokio::sync::oneshot::Sender<Result<serde_json::Value, String>>>,
 }
 
 impl WsTrueNas {
     pub fn new(host: &str, api_key: &str) -> Self {
         let base = host.trim_end_matches('/');
         let ws_base = base.replace("http://", "ws://").replace("https://", "wss://");
-        Self {
-            url: format!("{}/api/current", ws_base),
-            api_key: api_key.to_string(),
-            conn: tokio::sync::Mutex::new(None),
-        }
-    }
-
-    /// Send one JSON-RPC request and read until the matching response, skipping
-    /// notifications. Caller holds the connection lock.
-    async fn raw_call(
-        conn: &mut WsConn,
-        method: &str,
-        params: serde_json::Value,
-    ) -> Result<serde_json::Value, String> {
-        use futures::{SinkExt, StreamExt};
-        use tokio_tungstenite::tungstenite::Message;
-        let id = conn.next_id;
-        conn.next_id += 1;
-        let req = serde_json::json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
-        conn.ws.send(Message::Text(req.to_string().into())).await.map_err(|e| e.to_string())?;
-        loop {
-            let msg = conn
-                .ws
-                .next()
-                .await
-                .ok_or_else(|| "connection closed".to_string())?
-                .map_err(|e| e.to_string())?;
-            match msg {
-                Message::Text(t) => {
-                    let text = t.as_str();
-                    let v: serde_json::Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
-                    if v.get("id").and_then(|x| x.as_u64()) == Some(id) {
-                        if let Some(err) = v.get("error") {
-                            let reason = err
-                                .get("reason")
-                                .or_else(|| err.get("message"))
-                                .and_then(|x| x.as_str())
-                                .unwrap_or("");
-                            return Err(reason.to_string());
-                        }
-                        return Ok(v.get("result").cloned().unwrap_or(serde_json::Value::Null));
+        let url = format!("{}/api/current", ws_base);
+        let key = api_key.to_string();
+        let (tx, rx) = tokio::sync::mpsc::channel::<WsCmd>(64);
+        let events = Arc::new(tokio::sync::Notify::new());
+        let ev = events.clone();
+        // Spawn the connection task: connects, authenticates, then runs the
+        // reader/writer loop until the connection drops; reconnects on drop.
+        tokio::spawn(async move {
+            let mut rx = rx;
+            loop {
+                match run_connection(url.clone(), key.clone(), &mut rx, ev.clone()).await {
+                    Ok(()) => break,
+                    Err(e) => {
+                        tracing::warn!("websocket connection dropped: {e}; reconnecting in 5s");
+                        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
                     }
-                    // notification (collection_update) — skip
                 }
-                Message::Close(_) => return Err("connection closed".to_string()),
-                _ => {}
             }
-        }
+        });
+        Self { tx, events }
     }
 
+    /// Send a method call and await its response.
     async fn call(&self, method: &str, params: serde_json::Value) -> Result<serde_json::Value, String> {
-        let mut guard = self.conn.lock().await;
-        if guard.is_none() {
-            let (ws, _resp) = tokio_tungstenite::connect_async(&self.url).await.map_err(|e| e.to_string())?;
-            let mut conn = WsConn { ws, next_id: 1 };
-            Self::raw_call(&mut conn, "auth.login_with_api_key", serde_json::json!([self.api_key])).await?;
-            *guard = Some(conn);
-        }
-        let conn = guard.as_mut().expect("connection set above");
-        match Self::raw_call(conn, method, params).await {
-            Ok(v) => Ok(v),
-            Err(e) => {
-                *guard = None; // drop the dead connection; reconnect on the next call
-                Err(e)
-            }
-        }
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        self.tx
+            .send(WsCmd::Call { method: method.to_string(), params, reply })
+            .await
+            .map_err(|e| e.to_string())?;
+        rx.await.map_err(|e| e.to_string())?
+    }
+
+    /// Wait for the next `collection_update` event (event-driven trigger).
+    pub async fn wait_event(&self) {
+        self.events.notified().await;
     }
 
     /// Run a `*.query` method with the given filters; return the result array.
@@ -617,6 +596,89 @@ impl WsTrueNas {
         match self.call(method, serde_json::json!([filters])).await {
             Ok(v) => v.as_array().cloned().unwrap_or_default(),
             Err(_) => Vec::new(),
+        }
+    }
+}
+
+/// Owns one WebSocket connection: authenticate, then multiplex outgoing calls and
+/// incoming responses/notifications. Returns Ok when the channel closes.
+async fn run_connection(
+    url: String,
+    api_key: String,
+    rx: &mut tokio::sync::mpsc::Receiver<WsCmd>,
+    events: Arc<tokio::sync::Notify>,
+) -> Result<(), String> {
+    use futures::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+
+    let (ws, _resp) = tokio_tungstenite::connect_async(&url).await.map_err(|e| e.to_string())?;
+    let mut conn = WsConn { ws, next_id: 1, pending: std::collections::HashMap::new() };
+
+    // authenticate (blocking call on this connection)
+    {
+        let id = conn.next_id;
+        conn.next_id += 1;
+        let req = serde_json::json!({ "jsonrpc": "2.0", "id": id, "method": "auth.login_with_api_key", "params": [api_key] });
+        conn.ws.send(Message::Text(req.to_string().into())).await.map_err(|e| e.to_string())?;
+        // read until the auth response
+        loop {
+            let msg = conn.ws.next().await.ok_or_else(|| "closed during auth".to_string())?.map_err(|e| e.to_string())?;
+            if let Message::Text(t) = msg {
+                let v: serde_json::Value = serde_json::from_str(t.as_str()).map_err(|e| e.to_string())?;
+                if v.get("id").and_then(|x| x.as_u64()) == Some(id) {
+                    if v.get("error").is_some() {
+                        return Err("auth failed".to_string());
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    // multiplex: incoming (responses/notifications) and outgoing calls.
+    loop {
+        tokio::select! {
+            incoming = conn.ws.next() => {
+                let msg = match incoming {
+                    Some(Ok(m)) => m,
+                    Some(Err(e)) => return Err(e.to_string()),
+                    None => return Ok(()),
+                };
+                if let Message::Text(t) = msg {
+                    let v: serde_json::Value = match serde_json::from_str(t.as_str()) {
+                        Ok(v) => v,
+                        Err(_) => continue,
+                    };
+                    if let Some(id) = v.get("id").and_then(|x| x.as_u64()) {
+                        // response to a pending call
+                        if let Some(sender) = conn.pending.remove(&id) {
+                            let res = if let Some(err) = v.get("error") {
+                                let reason = err.get("reason").or_else(|| err.get("message")).and_then(|x| x.as_str()).unwrap_or("");
+                                Err(reason.to_string())
+                            } else {
+                                Ok(v.get("result").cloned().unwrap_or(serde_json::Value::Null))
+                            };
+                            let _ = sender.send(res);
+                        }
+                    } else if v.get("method").and_then(|x| x.as_str()) == Some("collection_update") {
+                        // event notification -> wake event waiters
+                        events.notify_waiters();
+                    }
+                }
+            }
+            cmd = rx.recv() => {
+                let cmd = match cmd { Some(c) => c, None => return Ok(()) };
+                let WsCmd::Call { method, params, reply } = cmd;
+                let id = conn.next_id;
+                conn.next_id += 1;
+                conn.pending.insert(id, reply);
+                let req = serde_json::json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
+                if let Err(e) = conn.ws.send(Message::Text(req.to_string().into())).await {
+                    if let Some(sender) = conn.pending.remove(&id) {
+                        let _ = sender.send(Err(e.to_string()));
+                    }
+                }
+            }
         }
     }
 }
