@@ -1,13 +1,13 @@
 #!/bin/sh
-# Автоматическая установка clonesvc на TrueNAS — схема как у ClubFoundry.
+# Автоматическая установка clonesvc на TrueNAS.
 #
 #   curl -fsSL -o /tmp/install.sh https://raw.githubusercontent.com/Vladeg/clonesvc/main/install.sh
 #   sudo sh /tmp/install.sh
 #
-# Схема ClubFoundry:
-#  - data-root Docker = /mnt/.ix-apps/docker (это датасет Apps Games/ix-apps/docker);
+# Схема:
+#  - data-root Docker = /mnt/.ix-apps/docker (датасет Apps Games/ix-apps/docker);
 #  - датасет монтируется, Docker использует его как data-root, данные Docker внутри датасета;
-#  - данные Docker и датасеты Apps — один путь, но датасет СМОНТИРОВАН, поэтому Docker
+#  - данные Docker и датасеты Apps — один путь, датасет СМОНТИРОВАН, поэтому Docker
 #    видит свои данные в датасете (конфликта нет, пока датасет смонтирован).
 set -eu
 
@@ -35,7 +35,7 @@ for d in Games/ix-apps Games/ix-apps/app_configs Games/ix-apps/app_mounts Games/
     zfs mount "$d" 2>/dev/null || true
 done
 
-# --- data-root Docker = /mnt/.ix-apps/docker (как у ClubFoundry) ---
+# --- data-root Docker = /mnt/.ix-apps/docker ---
 mkdir -p /etc/docker
 cat > /etc/docker/daemon.json <<'EOF'
 {
