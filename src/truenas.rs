@@ -297,8 +297,12 @@ impl TrueNasApi for ReqwestTrueNas {
 
     async fn snapshot_clone(&self, snapshot: &str, dataset_dst: &str) -> Result<(), String> {
         let body = serde_json::json!({ "snapshot": snapshot, "dataset_dst": dataset_dst });
-        self.post_json("/pool/snapshot/clone", &body).await?;
-        Ok(())
+        match self.post_json("/pool/snapshot/clone", &body).await {
+            Ok(_) => Ok(()),
+            // idempotent: clone already exists — treat as success.
+            Err(e) if e.contains("already exists") => Ok(()),
+            Err(e) => Err(e),
+        }
     }
 
     async fn snapshot_delete(&self, name: &str) -> Result<(), String> {
