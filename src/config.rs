@@ -26,6 +26,14 @@ pub struct Config {
     /// обслуживать все обнаруженные (кроме эталона). Заполняется галочками в веб-морде.
     #[serde(default)]
     pub managed_pcs: Vec<String>,
+    /// ClubFoundry cleanup buffer: minutes a clone is kept even when unreferenced,
+    /// so a rollback inside the window is possible. 0 disables the buffer.
+    #[serde(default = "default_cleanup_buffer_minutes")]
+    pub cleanup_buffer_minutes: u64,
+}
+
+fn default_cleanup_buffer_minutes() -> u64 {
+    30
 }
 
 impl Default for Config {
@@ -41,6 +49,7 @@ impl Default for Config {
             update_window: Some("00:00-05:00".to_string()),
             cleanup_enabled: true,
             managed_pcs: Vec::new(),
+            cleanup_buffer_minutes: default_cleanup_buffer_minutes(),
         }
     }
 }

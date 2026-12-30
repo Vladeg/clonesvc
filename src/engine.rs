@@ -1,3 +1,4 @@
+use crate::history;
 use crate::ping;
 use crate::truenas::{IscsiTarget, TrueNasApi};
 use serde::{Deserialize, Serialize};
@@ -87,6 +88,45 @@ pub fn save_source_signal(path: &Path, v: u64) {
         let _ = std::fs::create_dir_all(parent);
     }
     let _ = std::fs::write(path, serde_json::to_string(&v).unwrap_or_default());
+}
+
+/// PCs that have EVER had an iSCSI session (persisted). A PC is "active" when it
+/// has a session now or is in this set — inactive PCs (never connected, e.g. a
+/// spare machine with a target but no initiator login) get no clone and are purged.
+pub fn seen_pcs_path() -> PathBuf {
+    std::env::var("SEEN_PCS_PATH")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| "/app/data/seen_pcs.json".into())
+}
+
+pub fn load_seen_pcs(path: &Path) -> std::collections::HashSet<String> {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<std::collections::HashSet<String>>(&s).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_seen_pcs(path: &Path, set: &std::collections::HashSet<String>) {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(path, serde_json::to_string(set).unwrap_or_default());
+}
+
+/// Purge an inactive PC: delete its clones (best-effort, force) so orphaned
+/// volumes from a machine that never connects do not accumulate. Returns the
+/// deleted clone names.
+pub async fn purge_inactive_clones(api: &dyn TrueNasApi, pc: &str) -> Vec<String> {
+    let prefix = format!("Games/cln-{}-", pc.to_lowercase());
+    let clones = api.dataset_list(&prefix).await;
+    let mut deleted = Vec::new();
+    for c in &clones {
+        match api.dataset_delete(c).await {
+            Ok(_) => deleted.push(c.clone()),
+            Err(e) => tracing::warn!("purge clone {} for inactive {} failed: {e}", c, pc),
+        }
+    }
+    deleted
 }
 
 /// Liveness of the given PCs via ICMP (ClubFoundry host-liveness), replacing the
@@ -232,6 +272,7 @@ pub async fn manage_switches(
                                 if let Some(ext) = extents.iter().find(|e| e.id == t.extent_id) {
                                     state.expected_extent_serial = Some(ext.serial.clone());
                                 }
+                                history::record(&history::history_path(), "switch", Some(pc), &format!("switched to {}", clone));
                                 changed.push(pc.clone());
                             }
                             Err(e) => tracing::warn!("deferred switch for {} failed: {e}", pc),
@@ -269,6 +310,7 @@ pub async fn manage_switches(
                         state.prev_extent_path = None;
                         state.expected_extent_serial = None;
                         state.switched_at = None;
+                        history::record(&history::history_path(), "verify", Some(pc), "verified; old clone cleaned");
                         changed.push(pc.clone());
                     } else {
                         tracing::warn!("verify for {} pending (extent disk/serial mismatch)", pc);
@@ -282,6 +324,7 @@ pub async fn manage_switches(
                                     tracing::warn!("rolled back {} to previous clone (timeout)", pc);
                                     state.status = "deferred".to_string();
                                     state.switched_at = None;
+                                    history::record(&history::history_path(), "rollback", Some(pc), "rolled back to previous clone (timeout)");
                                     changed.push(pc.clone());
                                 }
                                 Err(e) => tracing::warn!("rollback for {} failed: {e}", pc),
@@ -381,10 +424,13 @@ pub async fn cleanup_unused(
 /// newer clone; the old one is orphaned). `prefix` filters clones, e.g. "Games/cln-".
 /// `keep_version` is the current cycle's version: clones of that version are never
 /// deleted, because the PC has not connected to them yet (it reconnects on reboot).
+/// `buffer_minutes` is the ClubFoundry cleanup buffer: a clone younger than this
+/// window is kept even if unreferenced, so a rollback within the window is possible.
 pub async fn cleanup_unused_clones(
     api: &dyn TrueNasApi,
     prefix: &str,
     keep_version: &str,
+    buffer_minutes: u64,
 ) -> Result<Vec<String>, String> {
     let clones = api.dataset_list(prefix).await;
     let extents = api.extent_list().await;
@@ -396,6 +442,7 @@ pub async fn cleanup_unused_clones(
         .map(|e| e.disk.trim_start_matches("zvol/").to_string())
         .collect();
     let keep_suffix = format!("-{}", keep_version);
+    let now = now_secs();
     let mut deleted = Vec::new();
     for c in &clones {
         // keep the just-created clone (PC hasn't connected yet) ...
@@ -405,6 +452,14 @@ pub async fn cleanup_unused_clones(
         // ... and anything an extent still references.
         if used.contains(c) {
             continue;
+        }
+        // ... and anything inside the cleanup-buffer window (rollback safety).
+        if buffer_minutes > 0 {
+            if let Some(created) = api.dataset_created_at(c).await {
+                if now.saturating_sub(created) < buffer_minutes * 60 {
+                    continue;
+                }
+            }
         }
         // one failed delete must not stop the rest of the cleanup.
         match api.dataset_delete(c).await {
@@ -667,7 +722,7 @@ mod tests {
             Extent { id: 1, name: "e1".into(), disk: "zvol/Games/cln-pc1-2".into(), serial: String::new(), naa: String::new() },
             Extent { id: 2, name: "e2".into(), disk: "zvol/Games/cln-pc2-1".into(), serial: String::new(), naa: String::new() },
         ];
-        let deleted = cleanup_unused_clones(&m, "Games/cln-", "2").await.unwrap();
+        let deleted = cleanup_unused_clones(&m, "Games/cln-", "2", 0).await.unwrap();
         // cln-pc1-1 orphaned (extent points at pc1-2) -> deleted.
         // cln-pc1-2 referenced -> kept. cln-pc2-1 referenced -> kept.
         assert_eq!(deleted, vec!["Games/cln-pc1-1".to_string()]);
@@ -683,10 +738,32 @@ mod tests {
             "Games/cln-pc1-3".to_string(), // current version, NOT referenced yet
         ];
         *m.extents.lock().unwrap() = vec![]; // no extent points at it (switch pending)
-        let deleted = cleanup_unused_clones(&m, "Games/cln-", "3").await.unwrap();
+        let deleted = cleanup_unused_clones(&m, "Games/cln-", "3", 0).await.unwrap();
         // just-created clone is kept even though no extent references it yet.
         assert!(deleted.is_empty());
         let calls = m.calls.lock().unwrap();
         assert!(!calls.iter().any(|c| c.contains("dataset_delete")));
+    }
+
+    #[tokio::test]
+    async fn cleanup_buffer_keeps_young_orphan() {
+        let m = MockTrueNas::default();
+        *m.datasets.lock().unwrap() = vec!["Games/cln-pc1-1".to_string()];
+        *m.extents.lock().unwrap() = vec![]; // orphaned
+        *m.created_at.lock().unwrap() = Some(now_secs() - 60); // created 60s ago
+        let deleted = cleanup_unused_clones(&m, "Games/cln-", "9", 30).await.unwrap();
+        // younger than the 30-minute buffer -> kept (rollback window).
+        assert!(deleted.is_empty());
+    }
+
+    #[tokio::test]
+    async fn cleanup_buffer_deletes_old_orphan() {
+        let m = MockTrueNas::default();
+        *m.datasets.lock().unwrap() = vec!["Games/cln-pc1-1".to_string()];
+        *m.extents.lock().unwrap() = vec![]; // orphaned
+        *m.created_at.lock().unwrap() = Some(now_secs() - 3600); // created 1h ago
+        let deleted = cleanup_unused_clones(&m, "Games/cln-", "9", 30).await.unwrap();
+        // older than the buffer -> deleted.
+        assert_eq!(deleted, vec!["Games/cln-pc1-1".to_string()]);
     }
 }

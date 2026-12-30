@@ -82,6 +82,9 @@ pub trait TrueNasApi: Send + Sync {
     /// used-bytes of a dataset/zvol (ClubFoundry source-change gate signal).
     /// `None` when unavailable — callers must fail OPEN (treat as changed).
     async fn dataset_used_bytes(&self, dataset: &str) -> Option<u64>;
+    /// creation time (epoch seconds) of a dataset — used by the cleanup buffer
+    /// so a just-created clone is not deleted before the rollback window closes.
+    async fn dataset_created_at(&self, dataset: &str) -> Option<u64>;
     /// list iSCSI extents (id, name, disk) — which clones are in use
     async fn extent_list(&self) -> Vec<Extent>;
     /// delete a dataset (ZVOL clone) by name
@@ -102,6 +105,7 @@ pub struct MockTrueNas {
     pub online: std::sync::Mutex<Vec<String>>,
     pub session_ips: std::sync::Mutex<Vec<(String, String)>>,
     pub used_bytes: std::sync::Mutex<Option<u64>>,
+    pub created_at: std::sync::Mutex<Option<u64>>,
 }
 
 impl MockTrueNas {
@@ -168,6 +172,10 @@ impl TrueNasApi for MockTrueNas {
         self.log("dataset_used_bytes");
         *self.used_bytes.lock().unwrap()
     }
+    async fn dataset_created_at(&self, _dataset: &str) -> Option<u64> {
+        self.log("dataset_created_at");
+        *self.created_at.lock().unwrap()
+    }
     async fn extent_list(&self) -> Vec<Extent> {
         self.log("extent_list");
         self.extents.lock().unwrap().clone()
@@ -225,6 +233,67 @@ fn find_used_bytes(v: &serde_json::Value, dataset: &str) -> Option<u64> {
             if let Some(children) = item["children"].as_array() {
                 if let Some(n) = find_used_bytes(&serde_json::Value::Array(children.clone()), dataset) {
                     return Some(n);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Extract an epoch-seconds timestamp from a TrueNAS datetime field, which may
+/// be `{parsed: {$date: <ms>}}`, `{parsed: <iso string>}`, or `{rawvalue: <...>}`.
+fn epoch_from_dt(v: &serde_json::Value) -> Option<u64> {
+    if let Some(ms) = v["parsed"]["$date"].as_u64() {
+        return Some(ms / 1000);
+    }
+    if let Some(s) = v["parsed"].as_str() {
+        // "2026-12-30T18:06:50.128Z" -> parse the leading date-time crudely.
+        if let Some(epoch) = parse_iso_epoch(s) {
+            return Some(epoch);
+        }
+    }
+    None
+}
+
+/// Minimal ISO-8601 -> epoch-seconds parser (no external crate): handles the
+/// `YYYY-MM-DDTHH:MM:SS(.frac)?(Z|+hh:mm)?` shape TrueNAS returns.
+fn parse_iso_epoch(s: &str) -> Option<u64> {
+    let b: Vec<u8> = s.bytes().collect();
+    let num = |a: usize, n: usize| -> Option<u64> {
+        std::str::from_utf8(&b.get(a..a + n)?).ok()?.parse().ok()
+    };
+    let year = num(0, 4)?;
+    if b.get(4) != Some(&b'-') || b.get(7) != Some(&b'-') {
+        return None;
+    }
+    let month = num(5, 2)?;
+    let day = num(8, 2)?;
+    let (hh, mm, ss) = if b.len() > 19 && b.get(10) == Some(&b'T') {
+        (num(11, 2)?, num(14, 2)?, num(17, 2)?)
+    } else {
+        (0, 0, 0)
+    };
+    // days from epoch (Howard Hinnant's algorithm), then pack y/md/h/ms.
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let doy = (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468;
+    Some(days * 86400 + hh * 3600 + mm * 60 + ss)
+}
+
+/// Find a dataset in a `/pool/dataset` tree and return its creation epoch.
+fn find_created_at(v: &serde_json::Value, dataset: &str) -> Option<u64> {
+    if let Some(arr) = v.as_array() {
+        for item in arr {
+            let id = item["id"].as_str().or_else(|| item["name"].as_str()).unwrap_or("");
+            if id.eq_ignore_ascii_case(dataset) {
+                return epoch_from_dt(&item["creation"]);
+            }
+            if let Some(children) = item["children"].as_array() {
+                if let Some(t) = find_created_at(&serde_json::Value::Array(children.clone()), dataset) {
+                    return Some(t);
                 }
             }
         }
@@ -566,6 +635,16 @@ impl TrueNasApi for ReqwestTrueNas {
             Ok(r) => {
                 let v: serde_json::Value = r.json().await.unwrap_or_default();
                 find_used_bytes(&v, dataset)
+            }
+            Err(_) => None,
+        }
+    }
+
+    async fn dataset_created_at(&self, dataset: &str) -> Option<u64> {
+        match self.get("/pool/dataset").await {
+            Ok(r) => {
+                let v: serde_json::Value = r.json().await.unwrap_or_default();
+                find_created_at(&v, dataset)
             }
             Err(_) => None,
         }
@@ -934,6 +1013,12 @@ impl TrueNasApi for WsTrueNas {
         rows.first().and_then(|d| {
             d["usedbydataset"]["parsed"].as_u64().or_else(|| d["used"]["parsed"].as_u64())
         })
+    }
+
+    async fn dataset_created_at(&self, dataset: &str) -> Option<u64> {
+        let filters = serde_json::json!([["id", "=", dataset]]);
+        let rows = self.query("pool.dataset.query", filters).await;
+        rows.first().and_then(|d| epoch_from_dt(&d["creation"]))
     }
 
     async fn extent_list(&self) -> Vec<Extent> {

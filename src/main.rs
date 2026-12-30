@@ -7,9 +7,10 @@ use axum::{
 use clonesvc::config::Config;
 use clonesvc::engine::{
     cleanup_unused, cleanup_unused_clones, discover_pcs, discover_targets, ensure_targets,
-    load_pc_ips, load_source_signal, load_switch_state, manage_switches, now_secs,
-    online_via_ping, pc_ips_path, run_cycle_online, save_pc_ips, save_source_signal,
-    save_switch_state, source_signal_path, switch_state_path, PcState, PcSwitchState,
+    load_pc_ips, load_seen_pcs, load_source_signal, load_switch_state, manage_switches, now_secs,
+    online_via_ping, pc_ips_path, purge_inactive_clones, run_cycle_online, save_pc_ips,
+    save_seen_pcs, save_source_signal, save_switch_state, seen_pcs_path, source_signal_path,
+    switch_state_path, PcState, PcSwitchState,
 };
 use clonesvc::ping::{next_delay_ms, ping_cycle, PingState};
 use clonesvc::truenas::{TrueNasApi, WsTrueNas};
@@ -130,13 +131,14 @@ async fn main() {
         let api = WsTrueNas::new(&host, &key);
         let mut pc_states: Vec<PcState> = Vec::new();
         loop {
-            let (source, interval, cleanup, managed) = {
+            let (source, interval, cleanup, managed, cleanup_buffer) = {
                 let c = st.read().await;
                 (
                     c.source_zvol.clone(),
                     c.interval_minutes,
                     c.cleanup_enabled,
                     c.managed_pcs.clone(),
+                    c.cleanup_buffer_minutes,
                 )
             };
             // a PC is managed when managed_pcs is empty (all) or lists it.
@@ -163,17 +165,58 @@ async fn main() {
                 let mut s = st_status.write().await;
                 s.available_pcs = available;
             }
+            // Active-PC detection (ClubFoundry): only create clones for PCs that
+            // have an iSCSI session now or have EVER had one. A spare machine with
+            // a target but no initiator login (never connects) is inactive: no
+            // clone is minted and its orphaned clones are purged.
+            let session_names: std::collections::HashSet<String> = api
+                .iscsi_session_ips()
+                .await
+                .into_iter()
+                .map(|(n, _)| n.to_lowercase())
+                .collect();
+            let seen_path = seen_pcs_path();
+            let mut seen = load_seen_pcs(&seen_path);
+            for n in &session_names {
+                seen.insert(n.clone());
+            }
+            save_seen_pcs(&seen_path, &seen);
+            let is_active = |name: &str| {
+                let l = name.to_lowercase();
+                session_names.contains(&l) || seen.contains(&l)
+            };
+
             let targets: Vec<_> = all_targets
                 .iter()
                 .filter(|t| {
                     // skip the master target: its extent points directly at the source zvol
                     // (a clone target's extent points at a cln-* / *_Clone instead).
                     let disk = t.extent_disk.trim_start_matches("zvol/");
-                    !disk.eq_ignore_ascii_case(&source) && is_managed(&t.name)
+                    !disk.eq_ignore_ascii_case(&source) && is_managed(&t.name) && is_active(&t.name)
                 })
                 .cloned()
                 .collect();
-            let pcs: Vec<String> = raw_pcs.into_iter().filter(|p| is_managed(p)).collect();
+            let pcs: Vec<String> = raw_pcs
+                .into_iter()
+                .filter(|p| is_managed(p) && is_active(p))
+                .collect();
+
+            // Purge clones of managed-but-inactive PCs (never connect).
+            for t in &all_targets {
+                let disk = t.extent_disk.trim_start_matches("zvol/");
+                if !disk.eq_ignore_ascii_case(&source) && is_managed(&t.name) && !is_active(&t.name) {
+                    let del = purge_inactive_clones(&api, &t.name).await;
+                    if !del.is_empty() {
+                        info!("purged {} clone(s) for inactive {}", del.len(), t.name);
+                        clonesvc::history::record(
+                            &clonesvc::history::history_path(),
+                            "purge",
+                            Some(&t.name),
+                            &format!("purged {} clone(s) for inactive PC", del.len()),
+                        );
+                    }
+                }
+            }
             if targets.is_empty() && pcs.is_empty() {
                 tracing::warn!("no iSCSI targets and no initiators; skipping cycle");
                 let notified = st_notify.notified();
@@ -251,6 +294,12 @@ async fn main() {
                         "cycle ok: snapshot={} switched={} deferred={}",
                         snap_name, switched, deferred
                     );
+                    clonesvc::history::record(
+                        &clonesvc::history::history_path(),
+                        "cycle",
+                        None,
+                        &format!("snapshot {} switched={} deferred={}", snap_name, switched, deferred),
+                    );
                     write_version(&sp, version);
                     // record the master's used-bytes so the next cycle's
                     // source-change gate can detect a no-op master.
@@ -286,7 +335,7 @@ async fn main() {
                     if cleanup {
                         // clones first: a snapshot can only be deleted after its
                         // dependent clones are gone.
-                        match cleanup_unused_clones(&api, "Games/cln-", &version.to_string()).await {
+                        match cleanup_unused_clones(&api, "Games/cln-", &version.to_string(), cleanup_buffer).await {
                             Ok(del) => info!("cleanup clones: deleted {} unused", del.len()),
                             Err(e) => tracing::warn!("cleanup clones failed: {e}"),
                         }
@@ -384,6 +433,7 @@ async fn main() {
         .route("/health", get(health))
         .route("/api/config", get(get_config).post(post_config))
         .route("/api/status", get(get_status))
+        .route("/api/history", get(get_history))
         .route("/api/create", post(post_create))
         .with_state(web);
 
@@ -560,4 +610,11 @@ async fn get_status(State(ws): State<WebState>) -> Json<serde_json::Value> {
     let mut val = serde_json::to_value(&*s).unwrap_or_default();
     val["memory_kb"] = serde_json::json!(read_rss_kb());
     Json(val)
+}
+
+/// Event journal (ClubFoundry history-service): newest events, pruned to a
+/// 30-day retention window so the file stays bounded.
+async fn get_history() -> Json<serde_json::Value> {
+    let events = clonesvc::history::load_and_prune(&clonesvc::history::history_path(), 30, 500);
+    Json(serde_json::json!({ "events": events }))
 }
