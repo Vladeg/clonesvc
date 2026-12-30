@@ -26,6 +26,7 @@ pub async fn run_cycle(
         Some(s) => s.clone(),
         None => api.snapshot_create(source_zvol, snapshot_name).await?,
     };
+    let mut cloned = 0usize;
     for t in targets {
         let ver = snapshot_name.trim_start_matches("snp-");
         let clone_dst = format!("Games/cln-{}-{}", t.name, ver);
@@ -36,10 +37,11 @@ pub async fn run_cycle(
         if let Err(e) = api.extent_update_disk(t.extent_id, &format!("zvol/{clone_dst}")).await {
             tracing::warn!("extent switch for {} failed: {e}", t.name);
         }
+        cloned += 1;
     }
     Ok(CycleResult {
         snapshot_name: snap.name,
-        cloned_pcs: targets.len(),
+        cloned_pcs: cloned,
     })
 }
 
