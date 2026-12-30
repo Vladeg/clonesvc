@@ -188,42 +188,56 @@ impl ReqwestTrueNas {
     }
 
     async fn get(&self, path: &str) -> Result<reqwest::Response, String> {
-        self.client
+        let res = self.client
             .get(format!("{}{}", self.base, path))
             .bearer_auth(&self.api_key)
             .send()
             .await
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        ok_status(res, path).await
     }
 
     async fn post_json(&self, path: &str, body: &serde_json::Value) -> Result<reqwest::Response, String> {
-        self.client
+        let res = self.client
             .post(format!("{}{}", self.base, path))
             .bearer_auth(&self.api_key)
             .json(body)
             .send()
             .await
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        ok_status(res, path).await
     }
 
     async fn delete(&self, path: &str) -> Result<reqwest::Response, String> {
-        self.client
+        let res = self.client
             .delete(format!("{}{}", self.base, path))
             .bearer_auth(&self.api_key)
             .send()
             .await
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        ok_status(res, path).await
     }
 
     async fn put_json(&self, path: &str, body: &serde_json::Value) -> Result<reqwest::Response, String> {
-        self.client
+        let res = self.client
             .put(format!("{}{}", self.base, path))
             .bearer_auth(&self.api_key)
             .json(body)
             .send()
             .await
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        ok_status(res, path).await
     }
+}
+
+/// Surface non-2xx responses as errors instead of silently treating them as Ok.
+async fn ok_status(res: reqwest::Response, path: &str) -> Result<reqwest::Response, String> {
+    let status = res.status();
+    if status.is_success() {
+        return Ok(res);
+    }
+    let body = res.text().await.unwrap_or_default();
+    Err(format!("HTTP {} for {}: {}", status.as_u16(), path, body.trim()))
 }
 
 #[async_trait::async_trait]
@@ -274,7 +288,10 @@ impl TrueNasApi for ReqwestTrueNas {
     }
 
     async fn snapshot_delete(&self, name: &str) -> Result<(), String> {
-        self.delete(&format!("/pool/snapshot/{name}")).await?;
+        // TrueNAS identifies a snapshot by its full path "dataset@snap"; the
+        // caller passes that. Encode the "/" so the path is a single segment.
+        let encoded = name.replace('/', "%2F");
+        self.delete(&format!("/pool/snapshot/{}", encoded)).await?;
         Ok(())
     }
 

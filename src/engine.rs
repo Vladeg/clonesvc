@@ -111,7 +111,7 @@ pub async fn cleanup_unused(
         .filter(|name| name.starts_with("snp-") && !used.contains(name))
         .collect();
     for name in &to_delete {
-        api.snapshot_delete(name).await?;
+        api.snapshot_delete(&format!("{dataset}@{name}")).await?;
     }
     Ok(to_delete)
 }
@@ -203,9 +203,9 @@ mod tests {
         let deleted = cleanup_unused(&m, "Games/zvolnew", &states).await.unwrap();
         assert_eq!(deleted, vec!["snp-1".to_string(), "snp-3".to_string()]);
         let calls = m.calls.lock().unwrap();
-        assert!(calls.iter().any(|c| c == "snapshot_delete snp-1"));
-        assert!(calls.iter().any(|c| c == "snapshot_delete snp-3"));
-        assert!(!calls.iter().any(|c| c == "snapshot_delete snp-2"));
+        assert!(calls.iter().any(|c| c == "snapshot_delete Games/zvolnew@snp-1"));
+        assert!(calls.iter().any(|c| c == "snapshot_delete Games/zvolnew@snp-3"));
+        assert!(!calls.iter().any(|c| c.contains("snp-2")));
     }
 
     #[tokio::test]
@@ -223,7 +223,7 @@ mod tests {
         assert_eq!(deleted, vec!["snp-1".to_string()]);
         let calls = m.calls.lock().unwrap();
         assert!(!calls.iter().any(|c| c.contains("B2X")));
-        assert!(!calls.iter().any(|c| c == "snapshot_delete snp-2"));
+        assert!(!calls.iter().any(|c| c.contains("snp-2")));
     }
 
     #[tokio::test]
