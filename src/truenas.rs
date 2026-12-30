@@ -349,7 +349,7 @@ impl TrueNasApi for ReqwestTrueNas {
     }
 
     async fn dataset_list(&self, prefix: &str) -> Vec<String> {
-        match self.get("/zfs/dataset").await {
+        match self.get("/pool/dataset").await {
             Ok(r) => {
                 let v: Vec<serde_json::Value> = r.json().await.unwrap_or_default();
                 v.iter()
@@ -388,7 +388,7 @@ impl TrueNasApi for ReqwestTrueNas {
 
     async fn dataset_delete(&self, name: &str) -> Result<(), String> {
         let encoded = name.replace('/', "%2F");
-        self.delete(&format!("/zfs/dataset/id/{}", encoded)).await?;
+        self.delete(&format!("/pool/dataset/id/{}", encoded)).await?;
         Ok(())
     }
 
