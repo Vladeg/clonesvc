@@ -67,12 +67,25 @@ async fn main() {
         let api = ReqwestTrueNas::new(&host, &key);
         let mut pc_states: Vec<PcState> = Vec::new();
         loop {
-            let (source, interval, cleanup) = {
+            let (source, interval, cleanup, exclude) = {
                 let c = st.read().await;
-                (c.source_zvol.clone(), c.interval_minutes, c.cleanup_enabled)
+                (
+                    c.source_zvol.clone(),
+                    c.interval_minutes,
+                    c.cleanup_enabled,
+                    c.exclude_targets.clone(),
+                )
             };
-            let targets = discover_targets(&api).await;
-            let pcs = discover_pcs(&api).await;
+            let targets: Vec<_> = discover_targets(&api)
+                .await
+                .into_iter()
+                .filter(|t| !exclude.iter().any(|e| e.eq_ignore_ascii_case(&t.name)))
+                .collect();
+            let pcs: Vec<String> = discover_pcs(&api)
+                .await
+                .into_iter()
+                .filter(|p| !exclude.iter().any(|e| e.eq_ignore_ascii_case(p)))
+                .collect();
             if targets.is_empty() && pcs.is_empty() {
                 tracing::warn!("no iSCSI targets and no initiators; skipping cycle");
                 tokio::time::sleep(std::time::Duration::from_secs(interval.max(1) as u64 * 60)).await;

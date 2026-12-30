@@ -20,6 +20,8 @@ pub struct Config {
     /// Автоматически удалять старые снапшоты/клоны, которые ни один ПК не использует.
     /// По умолчанию выключено — старые_objects остаются, пока не удалены вручную.
     pub cleanup_enabled: bool,
+    /// Имена таргетов/ПК, которые НЕ клонируются (эталон/master, не игровой ПК).
+    pub exclude_targets: Vec<String>,
 }
 
 impl Default for Config {
@@ -34,6 +36,7 @@ impl Default for Config {
             auto_update: true,
             update_window: Some("00:00-05:00".to_string()),
             cleanup_enabled: false,
+            exclude_targets: vec!["original".to_string()],
         }
     }
 }
