@@ -161,6 +161,23 @@ pub struct ReqwestTrueNas {
     api_key: String,
 }
 
+/// Recursively collect dataset names (full ZFS path) matching `prefix`,
+/// descending into nested `children` (the /pool/dataset response is a tree).
+fn collect_dataset_names(v: &serde_json::Value, prefix: &str, out: &mut Vec<String>) {
+    if let Some(arr) = v.as_array() {
+        for item in arr {
+            if let Some(name) = item["name"].as_str().or_else(|| item["id"].as_str()) {
+                if name.starts_with(prefix) {
+                    out.push(name.to_string());
+                }
+            }
+            if let Some(children) = item["children"].as_array() {
+                collect_dataset_names(&serde_json::Value::Array(children.clone()), prefix, out);
+            }
+        }
+    }
+}
+
 impl ReqwestTrueNas {
     pub fn new(host: &str, api_key: &str) -> Self {
         Self {
@@ -351,20 +368,10 @@ impl TrueNasApi for ReqwestTrueNas {
     async fn dataset_list(&self, prefix: &str) -> Vec<String> {
         match self.get("/pool/dataset").await {
             Ok(r) => {
-                let v: Vec<serde_json::Value> = r.json().await.unwrap_or_default();
-                v.iter()
-                    .filter_map(|d| {
-                        let name = d["name"]
-                            .as_str()
-                            .or_else(|| d["id"].as_str())?
-                            .to_string();
-                        if name.starts_with(prefix) {
-                            Some(name)
-                        } else {
-                            None
-                        }
-                    })
-                    .collect()
+                let v: serde_json::Value = r.json().await.unwrap_or_default();
+                let mut out = Vec::new();
+                collect_dataset_names(&v, prefix, &mut out);
+                out
             }
             Err(_) => Vec::new(),
         }
