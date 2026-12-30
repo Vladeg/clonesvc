@@ -9,7 +9,7 @@ use clonesvc::engine::{
     cleanup_unused, cleanup_unused_clones, discover_pcs, discover_targets, ensure_targets,
     run_cycle, PcState,
 };
-use clonesvc::truenas::{ReqwestTrueNas, TrueNasApi};
+use clonesvc::truenas::{TrueNasApi, WsTrueNas};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -118,7 +118,7 @@ async fn main() {
     let key = cfg.truenas_api_key.clone();
 
     tokio::spawn(async move {
-        let api = ReqwestTrueNas::new(&host, &key);
+        let api = WsTrueNas::new(&host, &key);
         let mut pc_states: Vec<PcState> = Vec::new();
         loop {
             let (source, interval, cleanup, managed) = {

@@ -480,6 +480,278 @@ impl TrueNasApi for ReqwestTrueNas {
     }
 }
 
+/// WebSocket JSON-RPC client for the TrueNAS API (`/api/current`). Works on
+/// TrueNAS 25.04+ (REST still present) and 27+ (REST removed; WebSocket is the
+/// only API). `params` is a flat array of positional args, matching the
+/// truenas_api_client convention. One persistent connection, serialized calls,
+/// reconnect on error.
+pub struct WsTrueNas {
+    url: String,
+    api_key: String,
+    conn: tokio::sync::Mutex<Option<WsConn>>,
+}
+
+struct WsConn {
+    ws: tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
+    next_id: u64,
+}
+
+impl WsTrueNas {
+    pub fn new(host: &str, api_key: &str) -> Self {
+        let base = host.trim_end_matches('/');
+        let ws_base = base.replace("http://", "ws://").replace("https://", "wss://");
+        Self {
+            url: format!("{}/api/current", ws_base),
+            api_key: api_key.to_string(),
+            conn: tokio::sync::Mutex::new(None),
+        }
+    }
+
+    /// Send one JSON-RPC request and read until the matching response, skipping
+    /// notifications. Caller holds the connection lock.
+    async fn raw_call(
+        conn: &mut WsConn,
+        method: &str,
+        params: serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        use futures::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+        let id = conn.next_id;
+        conn.next_id += 1;
+        let req = serde_json::json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
+        conn.ws.send(Message::Text(req.to_string().into())).await.map_err(|e| e.to_string())?;
+        loop {
+            let msg = conn
+                .ws
+                .next()
+                .await
+                .ok_or_else(|| "connection closed".to_string())?
+                .map_err(|e| e.to_string())?;
+            match msg {
+                Message::Text(t) => {
+                    let text = t.as_str();
+                    let v: serde_json::Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
+                    if v.get("id").and_then(|x| x.as_u64()) == Some(id) {
+                        if let Some(err) = v.get("error") {
+                            let reason = err
+                                .get("reason")
+                                .or_else(|| err.get("message"))
+                                .and_then(|x| x.as_str())
+                                .unwrap_or("");
+                            let data = err.get("data").map(|d| d.to_string()).unwrap_or_default();
+                            return Err(format!("{reason} {data}").trim().to_string());
+                        }
+                        return Ok(v.get("result").cloned().unwrap_or(serde_json::Value::Null));
+                    }
+                    // notification (collection_update) — skip
+                }
+                Message::Close(_) => return Err("connection closed".to_string()),
+                _ => {}
+            }
+        }
+    }
+
+    async fn call(&self, method: &str, params: serde_json::Value) -> Result<serde_json::Value, String> {
+        let mut guard = self.conn.lock().await;
+        if guard.is_none() {
+            let (ws, _resp) = tokio_tungstenite::connect_async(&self.url).await.map_err(|e| e.to_string())?;
+            let mut conn = WsConn { ws, next_id: 1 };
+            Self::raw_call(&mut conn, "auth.login_with_api_key", serde_json::json!([self.api_key])).await?;
+            *guard = Some(conn);
+        }
+        let conn = guard.as_mut().expect("connection set above");
+        match Self::raw_call(conn, method, params).await {
+            Ok(v) => Ok(v),
+            Err(e) => {
+                *guard = None; // drop the dead connection; reconnect on the next call
+                Err(e)
+            }
+        }
+    }
+
+    /// Run a `*.query` method with the given filters; return the result array.
+    async fn query(&self, method: &str, filters: serde_json::Value) -> Vec<serde_json::Value> {
+        match self.call(method, serde_json::json!([filters])).await {
+            Ok(v) => v.as_array().cloned().unwrap_or_default(),
+            Err(_) => Vec::new(),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl TrueNasApi for WsTrueNas {
+    async fn system_info(&self) -> Result<SystemInfo, String> {
+        let v = self.call("system.info", serde_json::json!([])).await?;
+        Ok(SystemInfo {
+            hostname: v["hostname"].as_str().unwrap_or("").to_string(),
+            version: v["version"].as_str().unwrap_or("").to_string(),
+        })
+    }
+
+    async fn snapshot_create(&self, dataset: &str, name: &str) -> Result<Snapshot, String> {
+        let res = self
+            .call("pool.snapshot.create", serde_json::json!([{ "dataset": dataset, "name": name }]))
+            .await;
+        match res {
+            Ok(v) => Ok(Snapshot {
+                id: v["id"].as_str().unwrap_or("").to_string(),
+                name: name.to_string(),
+            }),
+            Err(e) if e.contains("already exists") => Ok(Snapshot { id: format!("{dataset}@{name}"), name: name.to_string() }),
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn snapshot_list(&self, dataset: &str) -> Vec<Snapshot> {
+        let filters = serde_json::json!([["dataset", "=", dataset]]);
+        let rows = self.query("pool.snapshot.query", filters).await;
+        rows.iter()
+            .filter_map(|s| {
+                let id = s["id"].as_str().unwrap_or("").to_string();
+                let name = s["snapshot_name"]
+                    .as_str()
+                    .map(|n| n.to_string())
+                    .or_else(|| id.rsplit_once('@').map(|(_, n)| n.to_string()))
+                    .or_else(|| s["name"].as_str().map(|n| n.to_string()))?;
+                Some(Snapshot { id, name })
+            })
+            .collect()
+    }
+
+    async fn snapshot_clone(&self, snapshot: &str, dataset_dst: &str) -> Result<(), String> {
+        let res = self
+            .call("pool.snapshot.clone", serde_json::json!([{ "snapshot": snapshot, "dataset_dst": dataset_dst }]))
+            .await;
+        match res {
+            Ok(_) => Ok(()),
+            Err(e) if e.contains("already exists") => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn snapshot_delete(&self, name: &str) -> Result<(), String> {
+        match self.call("pool.snapshot.delete", serde_json::json!([name])).await {
+            Ok(_) => Ok(()),
+            Err(e) if e.contains("does not exist") || e.contains("not found") => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn extent_create(&self, name: &str, disk: &str) -> Result<Extent, String> {
+        let res = self
+            .call("iscsi.extent.create", serde_json::json!([{ "name": name, "type": "DISK", "disk": disk }]))
+            .await;
+        match res {
+            Ok(v) => Ok(Extent {
+                id: v["id"].as_i64().unwrap_or(0),
+                name: name.to_string(),
+                disk: disk.to_string(),
+            }),
+            Err(e) if e.contains("unique") || e.contains("already exists") => {
+                if let Some(ext) = self.extent_list().await.into_iter().find(|e| e.name.eq_ignore_ascii_case(name)) {
+                    return Ok(ext);
+                }
+                Err(e)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn target_create(&self, name: &str) -> Result<Target, String> {
+        let lname = name.to_lowercase();
+        let res = self.call("iscsi.target.create", serde_json::json!([{ "name": lname }])).await;
+        match res {
+            Ok(v) => Ok(Target { id: v["id"].as_i64().unwrap_or(0), name: lname }),
+            Err(e) if e.contains("unique") || e.contains("already exists") => {
+                if let Some(t) = self.iscsi_target_list().await.into_iter().find(|t| t.name.eq_ignore_ascii_case(&lname)) {
+                    return Ok(Target { id: t.id, name: lname });
+                }
+                Err(e)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn targetextent_create(&self, target: i64, extent: i64, lunid: i64) -> Result<TargetExtent, String> {
+        let v = self
+            .call(
+                "iscsi.targetextent.create",
+                serde_json::json!([{ "target": target, "extent": extent, "lunid": lunid }]),
+            )
+            .await?;
+        Ok(TargetExtent { id: v["id"].as_i64().unwrap_or(0), target, extent, lunid })
+    }
+
+    async fn iscsi_target_list(&self) -> Vec<IscsiTarget> {
+        let targets = self.query("iscsi.target.query", serde_json::json!([])).await;
+        let extents = self.query("iscsi.extent.query", serde_json::json!([])).await;
+        let tes = self.query("iscsi.targetextent.query", serde_json::json!([])).await;
+        let mut out = Vec::new();
+        for t in &targets {
+            let tid = t["id"].as_i64().unwrap_or(0);
+            let name = t["name"].as_str().unwrap_or("").to_string();
+            let iqn = t["iqn"].as_str().or_else(|| t["subnqn"].as_str()).unwrap_or("").to_string();
+            let te = tes.iter().find(|x| x["target"].as_i64() == Some(tid));
+            let eid = te.and_then(|x| x["extent"].as_i64()).unwrap_or(0);
+            let disk = extents
+                .iter()
+                .find(|e| e["id"].as_i64() == Some(eid))
+                .and_then(|e| e["disk"].as_str())
+                .unwrap_or("")
+                .to_string();
+            out.push(IscsiTarget { id: tid, name, iqn, extent_id: eid, extent_disk: disk });
+        }
+        out
+    }
+
+    async fn iscsi_initiator_list(&self) -> Vec<IscsiInitiator> {
+        let rows = self.query("iscsi.initiator.query", serde_json::json!([])).await;
+        rows.iter()
+            .map(|x| IscsiInitiator {
+                id: x["id"].as_i64().unwrap_or(0),
+                initiators: x["initiators"]
+                    .as_array()
+                    .map(|a| a.iter().filter_map(|i| i.as_str().map(|s| s.to_string())).collect())
+                    .unwrap_or_default(),
+                comment: x["comment"].as_str().unwrap_or("").to_string(),
+            })
+            .collect()
+    }
+
+    async fn dataset_list(&self, prefix: &str) -> Vec<String> {
+        let filters = serde_json::json!([["id", "^", prefix]]);
+        let rows = self.query("pool.dataset.query", filters).await;
+        rows.iter()
+            .filter_map(|d| d["id"].as_str().or_else(|| d["name"].as_str()).map(|s| s.to_string()))
+            .collect()
+    }
+
+    async fn extent_list(&self) -> Vec<Extent> {
+        let rows = self.query("iscsi.extent.query", serde_json::json!([])).await;
+        rows.iter()
+            .map(|e| Extent {
+                id: e["id"].as_i64().unwrap_or(0),
+                name: e["name"].as_str().unwrap_or("").to_string(),
+                disk: e["disk"].as_str().unwrap_or("").to_string(),
+            })
+            .collect()
+    }
+
+    async fn dataset_delete(&self, name: &str) -> Result<(), String> {
+        match self.call("pool.dataset.delete", serde_json::json!([name])).await {
+            Ok(_) => Ok(()),
+            Err(e) if e.contains("does not exist") || e.contains("not found") => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn extent_update_disk(&self, extent_id: i64, disk: &str) -> Result<(), String> {
+        // two positional args: the extent id and the update object.
+        self.call("iscsi.extent.update", serde_json::json!([extent_id, { "disk": disk }])).await?;
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
