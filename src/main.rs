@@ -289,10 +289,22 @@ async fn main() {
     tokio::spawn(async move {
         let api = WsTrueNas::new(&mon_host, &mon_key);
         let sp = switch_state_path();
+        info!("switch monitor started");
         loop {
             let online = api.iscsi_online_targets().await;
             let snapshot: std::collections::HashMap<String, PcSwitchState> = mon_deferred.read().await.clone();
             if !snapshot.is_empty() {
+                let offline_deferred: Vec<String> = snapshot
+                    .keys()
+                    .filter(|k| !online.iter().any(|o| o.eq_ignore_ascii_case(k)))
+                    .cloned()
+                    .collect();
+                info!(
+                    "monitor tick: online={} deferred={} offline_deferred=[{}]",
+                    online.len(),
+                    snapshot.len(),
+                    offline_deferred.join(",")
+                );
                 let targets = discover_targets(&api).await;
                 let mut store = snapshot;
                 let changed = manage_switches(&api, &mut store, &online, &targets, now_secs()).await;
