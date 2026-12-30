@@ -114,10 +114,27 @@ pub async fn cleanup_unused(
     Ok(to_delete)
 }
 
+/// Delete clone ZVOLs that no iSCSI extent references anymore (PC switched to a
+/// newer clone; the old one is orphaned). `prefix` filters clones, e.g. "Games/cln-".
+pub async fn cleanup_unused_clones(api: &dyn TrueNasApi, prefix: &str) -> Result<Vec<String>, String> {
+    let clones = api.dataset_list(prefix).await;
+    let extents = api.extent_list().await;
+    let used: std::collections::HashSet<String> = extents.iter().map(|e| e.disk.clone()).collect();
+    let mut deleted = Vec::new();
+    for c in &clones {
+        let disk = format!("zvol/{c}");
+        if !used.contains(&disk) {
+            api.dataset_delete(c).await?;
+            deleted.push(c.clone());
+        }
+    }
+    Ok(deleted)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::truenas::{IscsiInitiator, MockTrueNas, Snapshot};
+    use crate::truenas::{Extent, IscsiInitiator, MockTrueNas, Snapshot};
 
     fn two_targets() -> Vec<IscsiTarget> {
         vec![
@@ -232,5 +249,24 @@ mod tests {
         let calls = m.calls.lock().unwrap();
         assert!(calls.iter().any(|c| c.contains("target_create pc2")));
         assert!(!calls.iter().any(|c| c.contains("target_create pc1"))); // pc1 skipped
+    }
+
+    #[tokio::test]
+    async fn cleanup_unused_clones_deletes_unreferenced() {
+        let m = MockTrueNas::default();
+        *m.datasets.lock().unwrap() = vec![
+            "Games/cln-pc1-1".to_string(),
+            "Games/cln-pc1-2".to_string(),
+            "Games/cln-pc2-1".to_string(),
+        ];
+        *m.extents.lock().unwrap() = vec![
+            Extent { id: 1, name: "e1".into(), disk: "zvol/Games/cln-pc1-2".into() },
+            Extent { id: 2, name: "e2".into(), disk: "zvol/Games/cln-pc2-1".into() },
+        ];
+        let deleted = cleanup_unused_clones(&m, "Games/cln-").await.unwrap();
+        assert_eq!(deleted, vec!["Games/cln-pc1-1".to_string()]);
+        let calls = m.calls.lock().unwrap();
+        assert!(calls.iter().any(|c| c == "dataset_delete Games/cln-pc1-1"));
+        assert!(!calls.iter().any(|c| c == "dataset_delete Games/cln-pc1-2"));
     }
 }

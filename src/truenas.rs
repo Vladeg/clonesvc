@@ -67,6 +67,12 @@ pub trait TrueNasApi: Send + Sync {
     async fn iscsi_target_list(&self) -> Vec<IscsiTarget>;
     /// list iSCSI initiator groups (PC discovery — which PCs exist)
     async fn iscsi_initiator_list(&self) -> Vec<IscsiInitiator>;
+    /// list dataset names under a prefix (e.g. "Games/cln-") — for clone cleanup
+    async fn dataset_list(&self, prefix: &str) -> Vec<String>;
+    /// list iSCSI extents (id, name, disk) — which clones are in use
+    async fn extent_list(&self) -> Vec<Extent>;
+    /// delete a dataset (ZVOL clone) by name
+    async fn dataset_delete(&self, name: &str) -> Result<(), String>;
     /// re-point an existing extent's backing ZVOL to a new clone (switch)
     async fn extent_update_disk(&self, extent_id: i64, disk: &str) -> Result<(), String>;
 }
@@ -78,6 +84,8 @@ pub struct MockTrueNas {
     pub snapshots: std::sync::Mutex<Vec<Snapshot>>,
     pub targets: std::sync::Mutex<Vec<IscsiTarget>>,
     pub initiators: std::sync::Mutex<Vec<IscsiInitiator>>,
+    pub datasets: std::sync::Mutex<Vec<String>>,
+    pub extents: std::sync::Mutex<Vec<Extent>>,
 }
 
 impl MockTrueNas {
@@ -127,6 +135,18 @@ impl TrueNasApi for MockTrueNas {
     async fn iscsi_initiator_list(&self) -> Vec<IscsiInitiator> {
         self.log("iscsi_initiator_list");
         self.initiators.lock().unwrap().clone()
+    }
+    async fn dataset_list(&self, _prefix: &str) -> Vec<String> {
+        self.log("dataset_list");
+        self.datasets.lock().unwrap().clone()
+    }
+    async fn extent_list(&self) -> Vec<Extent> {
+        self.log("extent_list");
+        self.extents.lock().unwrap().clone()
+    }
+    async fn dataset_delete(&self, name: &str) -> Result<(), String> {
+        self.log(&format!("dataset_delete {name}"));
+        Ok(())
     }
     async fn extent_update_disk(&self, extent_id: i64, disk: &str) -> Result<(), String> {
         self.log(&format!("extent_update_disk e{extent_id} -> {disk}"));
@@ -326,6 +346,50 @@ impl TrueNasApi for ReqwestTrueNas {
             }
             Err(_) => Vec::new(),
         }
+    }
+
+    async fn dataset_list(&self, prefix: &str) -> Vec<String> {
+        match self.get("/zfs/dataset").await {
+            Ok(r) => {
+                let v: Vec<serde_json::Value> = r.json().await.unwrap_or_default();
+                v.iter()
+                    .filter_map(|d| {
+                        let name = d["name"]
+                            .as_str()
+                            .or_else(|| d["id"].as_str())?
+                            .to_string();
+                        if name.starts_with(prefix) {
+                            Some(name)
+                        } else {
+                            None
+                        }
+                    })
+                    .collect()
+            }
+            Err(_) => Vec::new(),
+        }
+    }
+
+    async fn extent_list(&self) -> Vec<Extent> {
+        match self.get("/iscsi/extent").await {
+            Ok(r) => {
+                let v: Vec<serde_json::Value> = r.json().await.unwrap_or_default();
+                v.iter()
+                    .map(|e| Extent {
+                        id: e["id"].as_i64().unwrap_or(0),
+                        name: e["name"].as_str().unwrap_or("").to_string(),
+                        disk: e["disk"].as_str().unwrap_or("").to_string(),
+                    })
+                    .collect()
+            }
+            Err(_) => Vec::new(),
+        }
+    }
+
+    async fn dataset_delete(&self, name: &str) -> Result<(), String> {
+        let encoded = name.replace('/', "%2F");
+        self.delete(&format!("/zfs/dataset/id/{}", encoded)).await?;
+        Ok(())
     }
 
     async fn extent_update_disk(&self, extent_id: i64, disk: &str) -> Result<(), String> {

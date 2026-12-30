@@ -6,7 +6,8 @@ use axum::{
 };
 use clonesvc::config::Config;
 use clonesvc::engine::{
-    cleanup_unused, discover_pcs, discover_targets, ensure_targets, run_cycle, PcState,
+    cleanup_unused, cleanup_unused_clones, discover_pcs, discover_targets, ensure_targets,
+    run_cycle, PcState,
 };
 use clonesvc::truenas::{ReqwestTrueNas, TrueNasApi};
 use std::net::SocketAddr;
@@ -133,8 +134,12 @@ async fn main() {
                     }
                     if cleanup {
                         match cleanup_unused(&api, &source, &pc_states).await {
-                            Ok(del) => info!("cleanup: deleted {} old snapshots", del.len()),
-                            Err(e) => tracing::warn!("cleanup failed: {e}"),
+                            Ok(del) => info!("cleanup snapshots: deleted {} old", del.len()),
+                            Err(e) => tracing::warn!("cleanup snapshots failed: {e}"),
+                        }
+                        match cleanup_unused_clones(&api, "Games/cln-").await {
+                            Ok(del) => info!("cleanup clones: deleted {} unused", del.len()),
+                            Err(e) => tracing::warn!("cleanup clones failed: {e}"),
                         }
                     }
                 }
