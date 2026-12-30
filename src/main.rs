@@ -8,13 +8,33 @@ use clonesvc::config::Config;
 use clonesvc::engine::{cleanup_unused, discover_targets, run_cycle, PcState};
 use clonesvc::truenas::ReqwestTrueNas;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::RwLock;
 use tracing::info;
 
 type AppState = Arc<RwLock<Config>>;
+
+fn state_path() -> PathBuf {
+    std::env::var("STATE_PATH")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| "/app/data/state.json".into())
+}
+
+fn read_version(path: &Path) -> u64 {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .and_then(|v| v["version"].as_u64())
+        .unwrap_or(0)
+}
+
+fn write_version(path: &Path, version: u64) {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(path, serde_json::json!({ "version": version }).to_string());
+}
 
 #[tokio::main]
 async fn main() {
@@ -56,11 +76,13 @@ async fn main() {
                 tokio::time::sleep(std::time::Duration::from_secs(interval.max(1) as u64 * 60)).await;
                 continue;
             }
-            let ts = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
-            let snap_name = format!("snp-{ts}");
+            let sp = state_path();
+            let version = read_version(&sp) + 1;
+            let snap_name = format!("snp-{version}");
             match run_cycle(&api, &source, &targets, &snap_name).await {
                 Ok(res) => {
                     info!("cycle ok: snapshot={} cloned_pcs={}", res.snapshot_name, res.cloned_pcs);
+                    write_version(&sp, version);
                     pc_states.clear();
                     for t in &targets {
                         pc_states.push(PcState { name: t.name.clone(), current_version: Some(snap_name.clone()) });
