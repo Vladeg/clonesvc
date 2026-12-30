@@ -1,6 +1,6 @@
 services:
   clonesvc:
-    image: ghcr.io/OWNER/clonesvc:latest
+    image: ghcr.io/vladeg/clonesvc:latest
     build: .
     ports:
       - "3000:3000"
@@ -15,12 +15,12 @@ services:
     restart: unless-stopped
 
   clonesvc-updater:
-    image: ghcr.io/OWNER/clonesvc-updater:latest
+    image: ghcr.io/vladeg/clonesvc-updater:latest
     build:
       context: .
       dockerfile: Dockerfile.updater
     environment:
-      GHCR_IMAGE: ${GHCR_IMAGE:-ghcr.io/OWNER/clonesvc}
+      GHCR_IMAGE: ${GHCR_IMAGE:-ghcr.io/vladeg/clonesvc}
       UPDATE_INTERVAL: ${UPDATE_INTERVAL:-3600}
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
