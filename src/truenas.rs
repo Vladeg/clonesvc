@@ -574,8 +574,7 @@ impl WsTrueNas {
                                 .or_else(|| err.get("message"))
                                 .and_then(|x| x.as_str())
                                 .unwrap_or("");
-                            let data = err.get("data").map(|d| d.to_string()).unwrap_or_default();
-                            return Err(format!("{reason} {data}").trim().to_string());
+                            return Err(reason.to_string());
                         }
                         return Ok(v.get("result").cloned().unwrap_or(serde_json::Value::Null));
                     }
