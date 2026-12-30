@@ -201,10 +201,13 @@ async fn main() {
                 .filter(|p| is_managed(p) && is_active(p))
                 .collect();
 
-            // Purge clones of managed-but-inactive PCs (never connect).
+            // Purge clones of managed-but-inactive PCs (never connect), and drop
+            // them from the switch store so the monitor stops tracking them.
+            let mut inactive: Vec<String> = Vec::new();
             for t in &all_targets {
                 let disk = t.extent_disk.trim_start_matches("zvol/");
                 if !disk.eq_ignore_ascii_case(&source) && is_managed(&t.name) && !is_active(&t.name) {
+                    inactive.push(t.name.clone());
                     let del = purge_inactive_clones(&api, &t.name).await;
                     if !del.is_empty() {
                         info!("purged {} clone(s) for inactive {}", del.len(), t.name);
@@ -216,6 +219,15 @@ async fn main() {
                         );
                     }
                 }
+            }
+            // Drop inactive PCs from the switch store so the monitor stops
+            // tracking (and pinging) machines that never connect.
+            if !inactive.is_empty() {
+                let mut d = st_deferred.write().await;
+                for name in &inactive {
+                    d.remove(name);
+                }
+                save_switch_state(&switch_state_path(), &d);
             }
             if targets.is_empty() && pcs.is_empty() {
                 tracing::warn!("no iSCSI targets and no initiators; skipping cycle");
