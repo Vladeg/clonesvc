@@ -82,7 +82,7 @@ services:
     network_mode: host
     environment:
       GHCR_IMAGE: ${GHCR_IMAGE:-ghcr.io/vladeg/clonesvc}
-      UPDATE_INTERVAL: ${UPDATE_INTERVAL:-3600}
+      UPDATE_INTERVAL: ${UPDATE_INTERVAL:-86400}
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       - ./docker-compose.yml:/compose/docker-compose.yml:ro
