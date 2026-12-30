@@ -76,7 +76,7 @@ async fn main() {
 
     let config_path = std::env::var("CONFIG_PATH")
         .map(PathBuf::from)
-        .unwrap_or_else(|_| "config.json".into());
+        .unwrap_or_else(|_| "/app/data/config.json".into());
 
     let cfg = match Config::load(&config_path) {
         Ok(c) => c,
