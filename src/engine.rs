@@ -333,7 +333,8 @@ pub async fn manage_switches(
                         }
                         state.status = "in_sync".to_string();
                         state.pending_clone = None;
-                        state.prev_extent_path = None;
+                        // keep the rollback point after verify (ClubFoundry-style):
+                        // a problem after verify can still be undone
                         state.expected_extent_serial = None;
                         state.switched_at = None;
                         history::record(&history::history_path(), "verify", Some(pc), "verified; old clone cleaned");
@@ -366,6 +367,32 @@ pub async fn manage_switches(
         }
     }
     changed
+}
+
+/// Roll a PC back to its previous clone. The rollback point survives verify
+/// (ClubFoundry-style), so a problem after verify can be undone; the caller
+/// persists the store afterwards.
+pub async fn rollback_to_prev(
+    api: &dyn TrueNasApi,
+    store: &mut HashMap<String, PcSwitchState>,
+    pc: &str,
+    targets: &[IscsiTarget],
+) -> Result<String, String> {
+    let st = store.get_mut(pc).ok_or_else(|| format!("no switch state for {pc}"))?;
+    let prev = st
+        .prev_extent_path
+        .clone()
+        .ok_or_else(|| format!("no rollback point for {pc}"))?;
+    let t = targets
+        .iter()
+        .find(|t| t.name.eq_ignore_ascii_case(pc))
+        .ok_or_else(|| format!("no target for {pc}"))?;
+    api.extent_update_disk(t.extent_id, &prev).await?;
+    st.status = "deferred".to_string();
+    st.pending_clone = None;
+    st.switched_at = None;
+    history::record(&history::history_path(), "rollback", Some(pc), &format!("manual rollback to {}", prev));
+    Ok(prev)
 }
 
 /// Состояние одного ПК: на каком снапшоте мастера он сейчас.
@@ -466,6 +493,7 @@ pub async fn cleanup_unused_clones(
     keep_version: &str,
     buffer_minutes: u64,
     managed: &std::collections::HashSet<String>,
+    keep_paths: &std::collections::HashSet<String>,
 ) -> Result<Vec<String>, String> {
     let clones = api.dataset_list(prefix).await;
     let extents = api.extent_list().await;
@@ -486,6 +514,10 @@ pub async fn cleanup_unused_clones(
         }
         // ... and anything an extent still references.
         if used.contains(c) {
+            continue;
+        }
+        // ... and rollback points kept for post-verify rollback.
+        if keep_paths.contains(c) {
             continue;
         }
         // ... and anything not created by the service (manual / legacy clones).
@@ -640,9 +672,30 @@ mod tests {
         // pc1 online + extent disk/serial match -> VERIFY passes: clean old clone, in_sync.
         manage_switches(&m, &mut store, &["pc1".to_string()], &targets, now_secs(), 0).await;
         assert_eq!(store["pc1"].status, "in_sync");
-        assert!(store["pc1"].prev_extent_path.is_none());
+        assert!(store["pc1"].prev_extent_path.is_some(), "rollback point kept after verify");
         let calls = m.calls.lock().unwrap();
         assert!(calls.iter().any(|c| c == "dataset_delete Games/cln-pc1-1"), "old clone cleaned");
+    }
+
+    #[tokio::test]
+    async fn rollback_to_prev_switches_extent_back() {
+        let m = MockTrueNas::default();
+        let targets = two_targets();
+        let mut store = std::collections::HashMap::new();
+        store.insert(
+            "pc1".to_string(),
+            PcSwitchState {
+                pending_clone: None,
+                prev_extent_path: Some("zvol/Games/cln-pc1-1".into()),
+                status: "in_sync".to_string(),
+                ..Default::default()
+            },
+        );
+        rollback_to_prev(&m, &mut store, "pc1", &targets).await.unwrap();
+        assert_eq!(store["pc1"].status, "deferred");
+        assert!(store["pc1"].pending_clone.is_none());
+        let calls = m.calls.lock().unwrap();
+        assert!(calls.iter().any(|c| c == "extent_update_disk e10 -> zvol/Games/cln-pc1-1"));
     }
 
     #[tokio::test]
@@ -776,7 +829,7 @@ mod tests {
                 .iter()
                 .map(|s| s.to_string())
                 .collect();
-        let deleted = cleanup_unused_clones(&m, "Games/cln-", "2", 0, &managed).await.unwrap();
+        let deleted = cleanup_unused_clones(&m, "Games/cln-", "2", 0, &managed, &std::collections::HashSet::new()).await.unwrap();
         // cln-pc1-1 orphaned (extent points at pc1-2) -> deleted.
         // cln-pc1-2 referenced -> kept. cln-pc2-1 referenced -> kept.
         assert_eq!(deleted, vec!["Games/cln-pc1-1".to_string()]);
@@ -793,7 +846,7 @@ mod tests {
         ];
         *m.extents.lock().unwrap() = vec![]; // no extent points at it (switch pending)
         let managed: std::collections::HashSet<String> = ["Games/cln-pc1-3"].iter().map(|s| s.to_string()).collect();
-        let deleted = cleanup_unused_clones(&m, "Games/cln-", "3", 0, &managed).await.unwrap();
+        let deleted = cleanup_unused_clones(&m, "Games/cln-", "3", 0, &managed, &std::collections::HashSet::new()).await.unwrap();
         // just-created clone is kept even though no extent references it yet.
         assert!(deleted.is_empty());
         let calls = m.calls.lock().unwrap();
@@ -807,7 +860,7 @@ mod tests {
         *m.extents.lock().unwrap() = vec![]; // orphaned
         *m.created_at.lock().unwrap() = Some(now_secs() - 60); // created 60s ago
         let managed: std::collections::HashSet<String> = ["Games/cln-pc1-1"].iter().map(|s| s.to_string()).collect();
-        let deleted = cleanup_unused_clones(&m, "Games/cln-", "9", 30, &managed).await.unwrap();
+        let deleted = cleanup_unused_clones(&m, "Games/cln-", "9", 30, &managed, &std::collections::HashSet::new()).await.unwrap();
         // younger than the 30-minute buffer -> kept (rollback window).
         assert!(deleted.is_empty());
     }
@@ -819,7 +872,7 @@ mod tests {
         *m.extents.lock().unwrap() = vec![]; // orphaned
         *m.created_at.lock().unwrap() = Some(now_secs() - 3600); // created 1h ago
         let managed: std::collections::HashSet<String> = ["Games/cln-pc1-1"].iter().map(|s| s.to_string()).collect();
-        let deleted = cleanup_unused_clones(&m, "Games/cln-", "9", 30, &managed).await.unwrap();
+        let deleted = cleanup_unused_clones(&m, "Games/cln-", "9", 30, &managed, &std::collections::HashSet::new()).await.unwrap();
         // older than the buffer -> deleted.
         assert_eq!(deleted, vec!["Games/cln-pc1-1".to_string()]);
     }
@@ -847,7 +900,7 @@ mod tests {
         *m.extents.lock().unwrap() = vec![];
         *m.created_at.lock().unwrap() = Some(now_secs() - 3600);
         let managed: std::collections::HashSet<String> = ["Games/cln-pc1-1"].iter().map(|s| s.to_string()).collect();
-        let deleted = cleanup_unused_clones(&m, "Games/cln-", "9", 30, &managed).await.unwrap();
+        let deleted = cleanup_unused_clones(&m, "Games/cln-", "9", 30, &managed, &std::collections::HashSet::new()).await.unwrap();
         assert_eq!(deleted, vec!["Games/cln-pc1-1".to_string()]);
     }
 }

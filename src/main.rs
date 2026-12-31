@@ -49,6 +49,8 @@ struct PcStatus {
     version: Option<String>,
     /// Epoch seconds the current clone ZVOL was created (dashboard).
     created_at: Option<u64>,
+    /// Leaf of the rollback point (previous clone), when one exists.
+    rollback: Option<String>,
 }
 
 type StatusState = Arc<RwLock<RunStatus>>;
@@ -65,6 +67,8 @@ struct WebState {
     config_path: PathBuf,
     /// Wakes the scheduler to run a cycle immediately (manual create).
     notify: Arc<tokio::sync::Notify>,
+    /// Per-PC switch states, for the manual rollback endpoint.
+    deferred: DeferredState,
 }
 
 fn state_path() -> PathBuf {
@@ -199,6 +203,7 @@ async fn main() {
                 // its creation time, shown even when a cycle is gated. Query the
                 // clone ZVOL's creation time for the dashboard.
                 let mut pcs_vec = Vec::new();
+                let dprev = st_deferred.read().await;
                 for t in all_targets.iter().filter(|t| {
                     let disk = t.extent_disk.trim_start_matches("zvol/");
                     !disk.eq_ignore_ascii_case(&source)
@@ -210,6 +215,10 @@ async fn main() {
                         name: t.name.clone(),
                         version: Some(leaf),
                         created_at: created,
+                        rollback: dprev
+                            .get(&t.name)
+                            .and_then(|s| s.prev_extent_path.as_ref())
+                            .map(|p| p.rsplit('/').next().unwrap_or("").to_string()),
                     });
                 }
                 let mut s = st_status.write().await;
@@ -252,6 +261,15 @@ async fn main() {
                 .filter(|p| is_managed(p) && is_active(p))
                 .collect();
 
+            // Rollback points (previous clones) are kept out of cleanup so a
+            // post-verify rollback stays possible.
+            let keep_paths: std::collections::HashSet<String> = {
+                let d = st_deferred.read().await;
+                d.values()
+                    .filter_map(|s| s.prev_extent_path.clone())
+                    .map(|p| p.trim_start_matches("zvol/").to_string())
+                    .collect()
+            };
             // Tracked clones: cleanup and purge only touch service-created
             // clones; seed with the ones currently referenced so legacy in-use
             // clones become deletable once orphaned later.
@@ -336,7 +354,7 @@ async fn main() {
                 // the old clones and their snapshots are orphaned now.
                 if cleanup {
                     let keep = read_version(&state_path()).to_string();
-                    match cleanup_unused_clones(&api, "Games/cln-", &keep, cleanup_buffer, &managed_clones).await {
+                    match cleanup_unused_clones(&api, "Games/cln-", &keep, cleanup_buffer, &managed_clones, &keep_paths).await {
                         Ok(del) => info!("cleanup clones: deleted {} unused", del.len()),
                         Err(e) => tracing::warn!("cleanup clones failed: {e}"),
                     }
@@ -424,6 +442,15 @@ async fn main() {
                     if let Some(cur) = current_used {
                         save_source_signal(&signal_path, cur);
                     }
+                    // rollback points per PC for the status table.
+                    let prevmap: std::collections::HashMap<String, String> = updates
+                        .iter()
+                        .filter_map(|(pc, st)| {
+                            st.prev_extent_path.as_ref().map(|p| {
+                                (pc.clone(), p.rsplit('/').next().unwrap_or("").to_string())
+                            })
+                        })
+                        .collect();
                     // merge per-PC switch states into the persistent store.
                     {
                         let mut d = st_deferred.write().await;
@@ -447,6 +474,7 @@ async fn main() {
                             name: t.name.clone(),
                             version: Some(leaf),
                             created_at: created,
+                            rollback: prevmap.get(&t.name).cloned(),
                         });
                     }
                     {
@@ -465,7 +493,7 @@ async fn main() {
                     if cleanup {
                         // clones first: a snapshot can only be deleted after its
                         // dependent clones are gone.
-                        match cleanup_unused_clones(&api, "Games/cln-", &version.to_string(), cleanup_buffer, &managed_clones).await {
+                        match cleanup_unused_clones(&api, "Games/cln-", &version.to_string(), cleanup_buffer, &managed_clones, &keep_paths).await {
                             Ok(del) => info!("cleanup clones: deleted {} unused", del.len()),
                             Err(e) => tracing::warn!("cleanup clones failed: {e}"),
                         }
@@ -566,6 +594,7 @@ async fn main() {
         status: status.clone(),
         config_path: config_path.clone(),
         notify: notify.clone(),
+        deferred: deferred.clone(),
     };
     let app = Router::new()
         .route("/", get(dashboard))
@@ -576,6 +605,7 @@ async fn main() {
         .route("/api/create", post(post_create))
         .route("/api/updates/check", get(updates_check))
         .route("/api/updates/apply", post(updates_apply))
+        .route("/api/rollback", post(post_rollback))
         .with_state(web);
 
     let addr = SocketAddr::from(([0, 0, 0, 0], port));
@@ -593,7 +623,7 @@ async fn dashboard() -> Html<&'static str> {
 <h2>Статус</h2>
 <div id="status">загрузка…</div>
 <h2>ПК × LUN</h2>
-<table id="pcs"><thead><tr><th>ПК</th><th>Клон</th><th>Создан</th><th>До обновления</th></tr></thead><tbody></tbody></table>
+<table id="pcs"><thead><tr><th>ПК</th><th>Клон</th><th>Создан</th><th>До обновления</th><th>Откат</th></tr></thead><tbody></tbody></table>
 <h2>Настройки</h2>
 <form id="cfg">
 <label>Интервал (минуты)<input name="interval_minutes" type="number" min="1"></label>
@@ -657,7 +687,7 @@ async function refresh(){
     document.getElementById('status').innerHTML=html;
     const pcs=(s.pcs||[]).slice().sort((a,b)=>a.name.localeCompare(b.name, undefined, { numeric: true }));
     const tb=document.querySelector('#pcs tbody'); tb.innerHTML='';
-    pcs.forEach(p=>{ const tr=document.createElement('tr'); tr.innerHTML=`<td>${p.name}</td><td>${p.version||'—'}</td><td>${fmtAgo(p.created_at)}</td><td>${fmtUntil(s.next_update_at)}</td>`; tb.appendChild(tr); });
+    pcs.forEach(p=>{ const tr=document.createElement('tr'); tr.innerHTML=`<td>${p.name}</td><td>${p.version||'—'}</td><td>${fmtAgo(p.created_at)}</td><td>${fmtUntil(s.next_update_at)}</td><td>${p.rollback?`<button data-rb="${p.name}">Откат</button>`:''}</td>`; tb.appendChild(tr); });
     const avail=(s.available_pcs||[]);
     const key=avail.join(',');
     if(key!==lastAvail){ lastAvail=key; renderPcList(avail); }
@@ -686,6 +716,12 @@ document.getElementById('cfg').addEventListener('submit',async ev=>{
 });
 document.getElementById('all-pcs').addEventListener('change',ev=>{
   document.querySelectorAll('#pc-list input').forEach(cb=>{ cb.checked=ev.target.checked; });
+});
+document.querySelector('#pcs tbody').addEventListener('click',async ev=>{
+  const b=ev.target.closest('button[data-rb]'); if(!b) return;
+  b.disabled=true;
+  await fetch('/api/rollback',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({pc:b.dataset.rb})});
+  await refresh();
 });
 document.getElementById('create').addEventListener('submit',async ev=>{
   ev.preventDefault();
@@ -824,6 +860,36 @@ async fn ghcr_latest_tag() -> Result<String, String> {
         .map(|a| a.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect())
         .unwrap_or_default();
     pick_latest_version(&tags).ok_or_else(|| "ghcr: no version tags".to_string())
+}
+
+/// POST /api/rollback: roll the named PC back to its previous clone. The
+/// rollback point survives verify (ClubFoundry-style), so a problem after
+/// verify can be undone.
+async fn post_rollback(
+    State(ws): State<WebState>,
+    Json(body): Json<serde_json::Value>,
+) -> axum::http::StatusCode {
+    let pc = body.get("pc").and_then(|x| x.as_str()).unwrap_or("").to_string();
+    if pc.is_empty() {
+        return axum::http::StatusCode::BAD_REQUEST;
+    }
+    let (host, key) = {
+        let c = ws.config.read().await;
+        (c.truenas_host.clone(), c.truenas_api_key.clone())
+    };
+    let api = WsTrueNas::new(&host, &key);
+    let targets = clonesvc::engine::discover_targets(&api).await;
+    let mut d = ws.deferred.write().await;
+    match clonesvc::engine::rollback_to_prev(&api, &mut d, &pc, &targets).await {
+        Ok(_) => {
+            save_switch_state(&switch_state_path(), &d);
+            axum::http::StatusCode::OK
+        }
+        Err(e) => {
+            tracing::warn!("rollback for {pc} failed: {e}");
+            axum::http::StatusCode::BAD_REQUEST
+        }
+    }
 }
 
 /// GET /api/updates/check: running version vs the latest published version.
