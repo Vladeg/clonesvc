@@ -6,6 +6,19 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use tracing::info;
 
+/// Crash-safe JSON write: write to a temp file then atomically rename over the
+/// target. A reader never sees a half-written file (rename replaces atomically
+/// on Windows and POSIX). Used by every state save so a crash mid-write cannot
+/// corrupt the persisted state.
+pub fn write_atomic(path: &Path, data: &str) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, data)?;
+    std::fs::rename(&tmp, path)
+}
+
 /// Per-PC switch state, persisted across restarts (state machine).
 /// `status`: "" (idle), "deferred" (online, switch postponed),
 /// "switched" (extent re-pointed, awaiting verify), "in_sync" (verified).
@@ -23,6 +36,115 @@ pub struct PcSwitchState {
     /// checks the extent still has this serial (identity).
     #[serde(default)]
     pub expected_extent_serial: Option<String>,
+    /// Stage 2 (circuit breaker): consecutive per-PC clone/switch failures.
+    /// Reset to 0 on success. ClubFoundry-style: a persistently failing PC
+    /// (e.g. master snapshot gone) must not spin the cycle forever.
+    #[serde(default)]
+    pub consecutive_failures: u32,
+    /// Stage 2: epoch seconds until which the breaker is open (PC skipped this
+    /// cycle). 0 means closed.
+    #[serde(default)]
+    pub breaker_open_until: u64,
+    /// Stage 5 (management safety): the operator explicitly confirmed this PC,
+    /// so destructive operations (purge, cleanup of its clones) may act on it.
+    #[serde(default)]
+    pub confirmed: bool,
+}
+
+/// Stage 2: consecutive failures before the breaker opens.
+pub const BREAKER_THRESHOLD: u32 = 3;
+/// Stage 2: how long the breaker stays open once tripped (seconds).
+pub const BREAKER_COOLDOWN_SECS: u64 = 3600;
+
+/// Stage 2: true while the PC's breaker is open (skip it this cycle).
+pub fn breaker_open(st: &PcSwitchState, now: u64) -> bool {
+    st.breaker_open_until > now
+}
+
+/// Stage 2: record one failure for the PC. Opens the breaker at the threshold;
+/// returns true if the breaker just tripped.
+pub fn record_failure(st: &mut PcSwitchState, now: u64) -> bool {
+    st.consecutive_failures = st.consecutive_failures.saturating_add(1);
+    if st.consecutive_failures >= BREAKER_THRESHOLD {
+        st.breaker_open_until = now.saturating_add(BREAKER_COOLDOWN_SECS);
+        return true;
+    }
+    false
+}
+
+/// Stage 2: record success — reset the failure counter and close the breaker.
+pub fn record_success(st: &mut PcSwitchState) {
+    st.consecutive_failures = 0;
+    st.breaker_open_until = 0;
+}
+
+/// Stage 2: drop targets whose breaker is open, so a persistently failing PC is
+/// skipped for the cooldown instead of spinning the cycle every run.
+pub fn filter_breaker_open(
+    targets: &[IscsiTarget],
+    store: &HashMap<String, PcSwitchState>,
+    now: u64,
+) -> Vec<IscsiTarget> {
+    targets
+        .iter()
+        .filter(|t| {
+            !store
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(&t.name))
+                .map(|(_, st)| breaker_open(st, now))
+                .unwrap_or(false)
+        })
+        .cloned()
+        .collect()
+}
+
+/// Case-insensitive key lookup in the per-PC store.
+fn find_key(store: &HashMap<String, PcSwitchState>, name: &str) -> Option<String> {
+    store
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        .map(|(k, _)| k.clone())
+}
+
+/// Stage 2: merge a cycle's per-PC results into the persistent store, preserving
+/// each PC's breaker/confirmation state across the merge. PCs present in
+/// `updates` succeeded (breaker reset); targets in `targets` but absent from
+/// `updates` failed this cycle (breaker updated). Returns PCs whose breaker just
+/// tripped, for logging.
+pub fn merge_cycle_results(
+    store: &mut HashMap<String, PcSwitchState>,
+    targets: &[IscsiTarget],
+    updates: Vec<(String, PcSwitchState)>,
+    now: u64,
+) -> Vec<String> {
+    let updated: std::collections::HashSet<String> = updates.iter().map(|(pc, _)| pc.clone()).collect();
+    let mut tripped = Vec::new();
+    for (pc, mut st) in updates {
+        if let Some(k) = find_key(store, &pc) {
+            let old = store.get(&k).unwrap();
+            st.consecutive_failures = old.consecutive_failures;
+            st.breaker_open_until = old.breaker_open_until;
+            st.confirmed = old.confirmed;
+        }
+        record_success(&mut st);
+        store.insert(pc, st);
+    }
+    for t in targets {
+        if updated.iter().any(|u| u.eq_ignore_ascii_case(&t.name)) {
+            continue;
+        }
+        let st = match find_key(store, &t.name) {
+            Some(k) => store.get_mut(&k).unwrap(),
+            None => {
+                store.insert(t.name.clone(), PcSwitchState::default());
+                store.get_mut(&t.name).unwrap()
+            }
+        };
+        if record_failure(st, now) {
+            tripped.push(t.name.clone());
+        }
+    }
+    tripped
 }
 
 pub fn switch_state_path() -> PathBuf {
@@ -39,10 +161,10 @@ pub fn load_switch_state(path: &Path) -> HashMap<String, PcSwitchState> {
 }
 
 pub fn save_switch_state(path: &Path, map: &HashMap<String, PcSwitchState>) {
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+    let data = serde_json::to_string_pretty(map).unwrap_or_default();
+    if let Err(e) = write_atomic(path, &data) {
+        tracing::warn!("save switch state failed: {e}");
     }
-    let _ = std::fs::write(path, serde_json::to_string_pretty(map).unwrap_or_default());
 }
 
 /// Clones created by the service (tracked by name). Cleanup and purge only
@@ -63,12 +185,12 @@ pub fn load_managed_clones(path: &Path) -> std::collections::HashSet<String> {
 }
 
 pub fn save_managed_clones(path: &Path, set: &std::collections::HashSet<String>) {
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
     let mut v: Vec<String> = set.iter().cloned().collect();
     v.sort();
-    let _ = std::fs::write(path, serde_json::to_string(&v).unwrap_or_default());
+    let data = serde_json::to_string(&v).unwrap_or_default();
+    if let Err(e) = write_atomic(path, &data) {
+        tracing::warn!("save managed clones failed: {e}");
+    }
 }
 
 pub fn track_clones(path: &Path, names: &[String]) {
@@ -96,10 +218,10 @@ pub fn load_pc_ips(path: &Path) -> HashMap<String, String> {
 }
 
 pub fn save_pc_ips(path: &Path, map: &HashMap<String, String>) {
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+    let data = serde_json::to_string_pretty(map).unwrap_or_default();
+    if let Err(e) = write_atomic(path, &data) {
+        tracing::warn!("save pc ips failed: {e}");
     }
-    let _ = std::fs::write(path, serde_json::to_string_pretty(map).unwrap_or_default());
 }
 
 /// Source-change gate: last-seen used-bytes of the master zvol.
@@ -118,10 +240,10 @@ pub fn load_source_signal(path: &Path) -> Option<u64> {
 }
 
 pub fn save_source_signal(path: &Path, v: u64) {
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+    let data = serde_json::to_string(&v).unwrap_or_default();
+    if let Err(e) = write_atomic(path, &data) {
+        tracing::warn!("save source signal failed: {e}");
     }
-    let _ = std::fs::write(path, serde_json::to_string(&v).unwrap_or_default());
 }
 
 /// Source-change gate decision (ClubFoundry-style signal): changed = the last
@@ -162,10 +284,10 @@ pub fn load_seen_pcs(path: &Path) -> std::collections::HashSet<String> {
 }
 
 pub fn save_seen_pcs(path: &Path, set: &std::collections::HashSet<String>) {
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+    let data = serde_json::to_string(set).unwrap_or_default();
+    if let Err(e) = write_atomic(path, &data) {
+        tracing::warn!("save seen pcs failed: {e}");
     }
-    let _ = std::fs::write(path, serde_json::to_string(set).unwrap_or_default());
 }
 
 /// Purge an inactive PC: delete its clones (best-effort, force) so orphaned
@@ -578,6 +700,80 @@ pub async fn cleanup_unused_clones(
     Ok(deleted)
 }
 
+/// Stage 3: reconciliation pass (self-heal). For each managed target whose extent
+/// points at a clone dataset that no longer exists on TrueNAS, recreate the clone
+/// from the master snapshot and re-point the extent, so a clone deleted
+/// out-of-band does not leave the PC stranded on a missing disk. Capped per pass
+/// to avoid a repair storm. Returns the healed PC names.
+pub async fn reconcile(
+    api: &dyn TrueNasApi,
+    source_zvol: &str,
+    targets: &[IscsiTarget],
+    snapshot_name: &str,
+    max_fixes: usize,
+) -> Vec<String> {
+    let mut healed = Vec::new();
+    let datasets: std::collections::HashSet<String> = api.dataset_list("Games/cln-").await.into_iter().collect();
+    let snap = api.snapshot_list(source_zvol).await.into_iter().find(|s| s.name == snapshot_name);
+    for t in targets {
+        if healed.len() >= max_fixes {
+            break;
+        }
+        let disk = t.extent_disk.trim_start_matches("zvol/").to_string();
+        if disk.is_empty() || disk.eq_ignore_ascii_case(source_zvol) || t.extent_id == 0 {
+            continue;
+        }
+        if datasets.iter().any(|d| d.eq_ignore_ascii_case(&disk)) {
+            continue; // clone present, extent consistent.
+        }
+        // clone missing: recreate from the master snapshot, then re-point extent.
+        let Some(s) = snap.as_ref() else { continue };
+        if api.snapshot_clone(&s.id, &disk).await.is_err() {
+            continue;
+        }
+        if api.extent_update_disk(t.extent_id, &format!("zvol/{disk}")).await.is_ok() {
+            info!("reconcile {}: recreated missing clone {} and re-pointed extent", t.name, disk);
+            history::record(
+                &history::history_path(),
+                "reconcile",
+                Some(&t.name),
+                &format!("recreated missing clone {disk}"),
+            );
+            healed.push(t.name.clone());
+        }
+    }
+    healed
+}
+
+pub fn receipt_path() -> PathBuf {
+    std::env::var("RECEIPT_PATH")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| "/app/data/receipt.json".into())
+}
+
+/// Stage 4: record a receipt of the current iSCSI structure (target -> extent ->
+/// clone) and the master snapshot list BEFORE a destructive cleanup, so the
+/// operator can see what was there and what cleanup removed. Overwritten each
+/// pass (bounded); returns the receipt for the caller.
+pub async fn record_receipt(api: &dyn TrueNasApi, source_zvol: &str, path: &Path) -> serde_json::Value {
+    let targets = api.iscsi_target_list().await;
+    let extents = api.extent_list().await;
+    let clones = api.dataset_list("Games/cln-").await;
+    let snaps = api.snapshot_list(source_zvol).await;
+    let receipt = serde_json::json!({
+        "at": now_secs(),
+        "source_zvol": source_zvol,
+        "targets": targets.iter().map(|t| serde_json::json!({ "id": t.id, "name": t.name, "extent_id": t.extent_id, "extent_disk": t.extent_disk })).collect::<Vec<_>>(),
+        "extents": extents.iter().map(|e| serde_json::json!({ "id": e.id, "name": e.name, "disk": e.disk })).collect::<Vec<_>>(),
+        "clones": clones,
+        "snapshots": snaps.iter().map(|s| s.name.clone()).collect::<Vec<_>>(),
+    });
+    if let Err(e) = write_atomic(path, &serde_json::to_string_pretty(&receipt).unwrap_or_default()) {
+        tracing::warn!("receipt write failed: {e}");
+    }
+    receipt
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -705,6 +901,7 @@ mod tests {
                 status: "switched".into(),
                 switched_at: Some(now_secs()),
                 expected_extent_serial: Some("ser1".into()),
+                ..Default::default()
             },
         );
         // pc1 online + extent disk/serial match -> VERIFY passes: clean old clone, in_sync.
@@ -757,6 +954,7 @@ mod tests {
                 status: "switched".into(),
                 switched_at: Some(now_secs()),
                 expected_extent_serial: Some("ser1".into()),
+                ..Default::default()
             },
         );
         manage_switches(&m, &mut store, &["pc1".to_string()], &targets, now_secs(), 0).await;
@@ -974,5 +1172,138 @@ mod tests {
         let managed: std::collections::HashSet<String> = ["Games/cln-pc1-1"].iter().map(|s| s.to_string()).collect();
         let deleted = cleanup_unused_clones(&m, "Games/cln-", "9", 30, &managed, &std::collections::HashSet::new()).await.unwrap();
         assert_eq!(deleted, vec!["Games/cln-pc1-1".to_string()]);
+    }
+
+    #[test]
+    fn write_atomic_creates_file_with_full_content() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target").join("atomic-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("state.json");
+        write_atomic(&path, "{\"a\":1}").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{\"a\":1}");
+        // overwrite replaces atomically, no leftover temp.
+        write_atomic(&path, "{\"a\":2}").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{\"a\":2}");
+        assert!(!path.with_extension("tmp").exists(), "temp renamed away");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn breaker_opens_at_threshold_and_resets_on_success() {
+        let mut st = PcSwitchState::default();
+        let now = 1000;
+        assert!(!breaker_open(&st, now));
+        record_failure(&mut st, now);
+        record_failure(&mut st, now);
+        assert_eq!(st.consecutive_failures, 2);
+        assert!(!breaker_open(&st, now), "below threshold");
+        record_failure(&mut st, now);
+        assert!(breaker_open(&st, now), "opened at threshold");
+        assert!(st.breaker_open_until > now);
+        record_success(&mut st);
+        assert_eq!(st.consecutive_failures, 0);
+        assert!(!breaker_open(&st, now), "closed after success");
+        // breaker expires after cooldown.
+        st.breaker_open_until = now + 10;
+        assert!(breaker_open(&st, now + 5));
+        assert!(!breaker_open(&st, now + 11));
+    }
+
+    #[test]
+    fn filter_breaker_open_drops_only_open_pcs() {
+        let targets = vec![
+            IscsiTarget { id: 1, name: "a".into(), iqn: String::new(), extent_id: 0, extent_disk: String::new() },
+            IscsiTarget { id: 2, name: "b".into(), iqn: String::new(), extent_id: 0, extent_disk: String::new() },
+        ];
+        let mut store = HashMap::new();
+        store.insert("a".to_string(), PcSwitchState { breaker_open_until: 9999, ..Default::default() });
+        let kept = filter_breaker_open(&targets, &store, 1000);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].name, "b");
+    }
+
+    #[test]
+    fn merge_cycle_results_preserves_confirmed_and_resets_breaker_on_success() {
+        let targets = vec![
+            IscsiTarget { id: 1, name: "a".into(), iqn: String::new(), extent_id: 0, extent_disk: String::new() },
+            IscsiTarget { id: 2, name: "b".into(), iqn: String::new(), extent_id: 0, extent_disk: String::new() },
+        ];
+        let mut store = HashMap::new();
+        store.insert(
+            "a".to_string(),
+            PcSwitchState { confirmed: true, consecutive_failures: 1, breaker_open_until: 5000, ..Default::default() },
+        );
+        // "a" succeeded (in updates), "b" failed (not in updates).
+        let updates = vec![(
+            "a".to_string(),
+            PcSwitchState { status: "switched".into(), ..Default::default() },
+        )];
+        let tripped = merge_cycle_results(&mut store, &targets, updates, 1000);
+        // a: confirmed preserved, breaker reset by success.
+        assert!(store["a"].confirmed);
+        assert_eq!(store["a"].consecutive_failures, 0);
+        assert_eq!(store["a"].breaker_open_until, 0);
+        assert_eq!(store["a"].status, "switched");
+        // b: failed once, below threshold -> breaker not tripped.
+        assert_eq!(store["b"].consecutive_failures, 1);
+        assert!(tripped.is_empty());
+    }
+
+    #[test]
+    fn merge_cycle_results_trips_breaker_after_threshold_failures() {
+        let targets = vec![IscsiTarget { id: 1, name: "a".into(), iqn: String::new(), extent_id: 0, extent_disk: String::new() }];
+        let mut store = HashMap::new();
+        // two prior failures already recorded.
+        store.insert("a".to_string(), PcSwitchState { consecutive_failures: 2, ..Default::default() });
+        let tripped = merge_cycle_results(&mut store, &targets, vec![], 1000);
+        assert_eq!(tripped, vec!["a".to_string()]);
+        assert!(breaker_open(&store["a"], 1000));
+    }
+
+    #[tokio::test]
+    async fn reconcile_recreates_missing_clone_and_repoints_extent() {
+        let m = MockTrueNas::default();
+        *m.snapshots.lock().unwrap() = vec![Snapshot { id: "Games/zvolnew@snp-5".into(), name: "snp-5".into() }];
+        *m.datasets.lock().unwrap() = vec![]; // clone missing
+        let targets = vec![IscsiTarget {
+            id: 1, name: "pc1".into(), iqn: String::new(), extent_id: 10,
+            extent_disk: "zvol/Games/cln-pc1-5".into(),
+        }];
+        let healed = reconcile(&m, "Games/zvolnew", &targets, "snp-5", 5).await;
+        assert_eq!(healed, vec!["pc1".to_string()]);
+        let calls = m.calls.lock().unwrap();
+        assert!(calls.iter().any(|c| c.contains("snapshot_clone Games/zvolnew@snp-5 -> Games/cln-pc1-5")));
+        assert!(calls.iter().any(|c| c.contains("extent_update_disk e10 -> zvol/Games/cln-pc1-5")));
+    }
+
+    #[tokio::test]
+    async fn reconcile_skips_present_clone() {
+        let m = MockTrueNas::default();
+        *m.snapshots.lock().unwrap() = vec![Snapshot { id: "Games/zvolnew@snp-5".into(), name: "snp-5".into() }];
+        *m.datasets.lock().unwrap() = vec!["Games/cln-pc1-5".to_string()]; // present
+        let targets = vec![IscsiTarget {
+            id: 1, name: "pc1".into(), iqn: String::new(), extent_id: 10,
+            extent_disk: "zvol/Games/cln-pc1-5".into(),
+        }];
+        let healed = reconcile(&m, "Games/zvolnew", &targets, "snp-5", 5).await;
+        assert!(healed.is_empty());
+        let calls = m.calls.lock().unwrap();
+        assert!(!calls.iter().any(|c| c.contains("snapshot_clone")), "present clone not recreated");
+    }
+
+    #[tokio::test]
+    async fn record_receipt_writes_structure_file() {
+        let m = MockTrueNas::default();
+        *m.targets.lock().unwrap() = vec![IscsiTarget {
+            id: 1, name: "pc1".into(), iqn: String::new(), extent_id: 10,
+            extent_disk: "zvol/Games/cln-pc1-5".into(),
+        }];
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target").join("receipt-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("receipt.json");
+        let r = record_receipt(&m, "Games/zvolnew", &path).await;
+        assert_eq!(r["source_zvol"].as_str(), Some("Games/zvolnew"));
+        assert!(path.exists(), "receipt file written");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

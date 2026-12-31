@@ -1,6 +1,6 @@
 [package]
 name = "clonesvc"
-version = "0.17.9"
+version = "0.18.0"
 edition = "2021"
 
 [dependencies]
@@ -9,7 +9,7 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "sync"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 async-trait = "0.1"
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "native-tls"] }
 tokio-tungstenite = "0.24"
 futures = "0.3"
 tracing = "0.1"

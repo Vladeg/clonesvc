@@ -996,28 +996,36 @@ impl TrueNasApi for WsTrueNas {
     }
 
     async fn extent_create(&self, name: &str, disk: &str) -> Result<Extent, String> {
-        let res = self
-            .call(
-                "iscsi.extent.create",
-                serde_json::json!([{ "name": name, "type": "DISK", "disk": disk, "blocksize": LB_SIZE }]),
-            )
-            .await;
-        match res {
-            Ok(v) => Ok(Extent {
-                id: v["id"].as_i64().unwrap_or(0),
-                name: name.to_string(),
-                disk: disk.to_string(),
-                serial: v["serial"].as_str().unwrap_or("").to_string(),
-                naa: v["naa"].as_str().unwrap_or("").to_string(),
-            }),
-            Err(e) if e.contains("unique") || e.contains("already exists") => {
-                if let Some(ext) = self.extent_list().await.into_iter().find(|e| e.name.eq_ignore_ascii_case(name)) {
-                    return Ok(ext);
-                }
-                Err(e)
+        // Stage 7 (capability layer): TrueNAS versions name the extent block-size
+        // field differently ("blocksize" vs "logical_block_size"). Try each known
+        // name, then omit it; a 422 schema mismatch falls through to the next
+        // variant instead of failing the cycle.
+        let mut last_err = String::new();
+        for field in ["blocksize", "logical_block_size", ""] {
+            let mut obj = serde_json::json!({ "name": name, "type": "DISK", "disk": disk });
+            if !field.is_empty() {
+                obj[field] = serde_json::json!(LB_SIZE);
             }
-            Err(e) => Err(e),
+            match self.call("iscsi.extent.create", serde_json::json!([obj])).await {
+                Ok(v) => {
+                    return Ok(Extent {
+                        id: v["id"].as_i64().unwrap_or(0),
+                        name: name.to_string(),
+                        disk: disk.to_string(),
+                        serial: v["serial"].as_str().unwrap_or("").to_string(),
+                        naa: v["naa"].as_str().unwrap_or("").to_string(),
+                    });
+                }
+                Err(e) if e.contains("unique") || e.contains("already exists") => {
+                    if let Some(ext) = self.extent_list().await.into_iter().find(|e| e.name.eq_ignore_ascii_case(name)) {
+                        return Ok(ext);
+                    }
+                    return Err(e);
+                }
+                Err(e) => last_err = e,
+            }
         }
+        Err(last_err)
     }
 
     async fn target_create(&self, name: &str) -> Result<Target, String> {
@@ -1176,13 +1184,21 @@ impl TrueNasApi for WsTrueNas {
     }
 
     async fn extent_update_disk(&self, extent_id: i64, disk: &str) -> Result<(), String> {
-        // two positional args: the extent id and the update object.
-        self.call(
-            "iscsi.extent.update",
-            serde_json::json!([extent_id, { "disk": disk, "blocksize": LB_SIZE }]),
-        )
-        .await?;
-        Ok(())
+        // Stage 7 (capability layer): retry the block-size field under its known
+        // names across TrueNAS versions; a 422 schema mismatch falls through.
+        let mut last_err = String::new();
+        for field in ["blocksize", "logical_block_size", ""] {
+            let mut obj = serde_json::json!({ "disk": disk });
+            if !field.is_empty() {
+                obj[field] = serde_json::json!(LB_SIZE);
+            }
+            // two positional args: the extent id and the update object.
+            match self.call("iscsi.extent.update", serde_json::json!([extent_id, obj])).await {
+                Ok(_) => return Ok(()),
+                Err(e) => last_err = e,
+            }
+        }
+        Err(last_err)
     }
 }
 

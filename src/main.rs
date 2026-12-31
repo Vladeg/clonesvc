@@ -94,10 +94,10 @@ fn read_version(path: &Path) -> u64 {
 }
 
 fn write_version(path: &Path, version: u64) {
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+    let data = serde_json::json!({ "version": version }).to_string();
+    if let Err(e) = clonesvc::engine::write_atomic(path, &data) {
+        tracing::warn!("write version failed: {e}");
     }
-    let _ = std::fs::write(path, serde_json::json!({ "version": version }).to_string());
 }
 
 /// Current resident set size in KB, read from /proc/self/status (Linux container).
@@ -288,10 +288,37 @@ async fn main() {
                 }
             }
             save_managed_clones(&managed_clones_path(), &managed_clones);
+            // Stage 5: management safety — persist the confirmed flag for managed
+            // PCs; the destructive purge below acts only on confirmed PCs.
+            let confirmed_pcs: std::collections::HashSet<String> = {
+                let mut d = st_deferred.write().await;
+                let mut set = std::collections::HashSet::new();
+                for t in &all_targets {
+                    let disk = t.extent_disk.trim_start_matches("zvol/");
+                    if disk.eq_ignore_ascii_case(&source) || !is_managed(&t.name) {
+                        continue;
+                    }
+                    match d.iter().find(|(k, _)| k.eq_ignore_ascii_case(&t.name)).map(|(k, _)| k.clone()) {
+                        Some(k) => {
+                            d.get_mut(&k).unwrap().confirmed = true;
+                        }
+                        None => {
+                            d.insert(t.name.clone(), PcSwitchState { confirmed: true, ..Default::default() });
+                        }
+                    }
+                    set.insert(t.name.to_lowercase());
+                }
+                save_switch_state(&switch_state_path(), &d);
+                set
+            };
             // Purge clones of managed-but-inactive PCs (never connect).
             for t in &all_targets {
                 let disk = t.extent_disk.trim_start_matches("zvol/");
-                if !disk.eq_ignore_ascii_case(&source) && is_managed(&t.name) && !is_active(&t.name) {
+                if !disk.eq_ignore_ascii_case(&source)
+                    && is_managed(&t.name)
+                    && !is_active(&t.name)
+                    && confirmed_pcs.contains(&t.name.to_lowercase())
+                {
                     // grace: a never-connected target keeps its clone for 24h, so
                     // a manually onboarded PC that connects later is not left on a
                     // deleted disk; older inactivity means a spare machine.
@@ -457,6 +484,12 @@ async fn main() {
                     !disk.eq_ignore_ascii_case(&source) && is_managed(&t.name)
                 })
                 .collect();
+            // Stage 2: skip PCs whose circuit breaker is open (persistently
+            // failing), so a bad PC does not spin the cycle every run.
+            let targets: Vec<_> = {
+                let d = st_deferred.read().await;
+                clonesvc::engine::filter_breaker_open(&targets, &d, now_secs())
+            };
             // Liveness via ICMP ping, not the iSCSI session: SCST keeps a dead
             // session open through a reboot, so
             // session presence cannot tell an online PC from a rebooting one.
@@ -487,14 +520,22 @@ async fn main() {
                             })
                         })
                         .collect();
-                    // merge per-PC switch states into the persistent store.
-                    {
-                        let mut d = st_deferred.write().await;
-                        for (pc, st) in updates {
-                            d.insert(pc, st);
-                        }
-                        save_switch_state(&switch_state_path(), &d);
+                    // Stage 2: merge cycle results into the persistent store,
+                    // preserving breaker/confirmed state, and record per-PC
+                    // success/failure for the circuit breaker.
+                    let mut d = st_deferred.write().await;
+                    let tripped =
+                        clonesvc::engine::merge_cycle_results(&mut d, &targets, updates, now_secs());
+                    if !tripped.is_empty() {
+                        info!("breaker tripped for: {}", tripped.join(", "));
+                        clonesvc::history::record(
+                            &clonesvc::history::history_path(),
+                            "breaker",
+                            None,
+                            &format!("breaker opened for {}", tripped.join(", ")),
+                        );
                     }
+                    save_switch_state(&switch_state_path(), &d);
                     pc_states.clear();
                     for t in &targets {
                         pc_states.push(PcState { name: t.name.clone(), current_version: Some(snap_name.clone()) });
@@ -531,6 +572,8 @@ async fn main() {
                         s.next_update_at = Some(now_secs() + u64::from(interval.max(1)) * 60);
                     }
                     if cleanup {
+                        // Stage 4: receipt of the current structure before cleanup.
+                        clonesvc::engine::record_receipt(&api, &source, &clonesvc::engine::receipt_path()).await;
                         // clones first: a snapshot can only be deleted after its
                         // dependent clones are gone.
                         match cleanup_unused_clones(&api, "Games/cln-", &version.to_string(), cleanup_buffer, &managed_clones, &keep_paths).await {
@@ -547,6 +590,14 @@ async fn main() {
                     tracing::warn!("cycle failed (TrueNAS недоступен?): {e}");
                     let mut s = st_status.write().await;
                     s.last_error = Some(e);
+                }
+            }
+            // Stage 3: reconciliation — heal targets whose extent points at a
+            // missing clone (deleted out-of-band). Capped per pass.
+            {
+                let healed = clonesvc::engine::reconcile(&api, &source, &targets, &snap_name, 5).await;
+                if !healed.is_empty() {
+                    info!("reconciled {} PC(s): {}", healed.len(), healed.join(", "));
                 }
             }
             let notified = st_notify.notified();
@@ -642,6 +693,7 @@ async fn main() {
         .route("/api/config", get(get_config).post(post_config))
         .route("/api/status", get(get_status))
         .route("/api/history", get(get_history))
+        .route("/api/tasks", get(get_tasks))
         .route("/api/create", post(post_create))
         .route("/api/updates/check", get(updates_check))
         .route("/api/updates/apply", post(updates_apply))
@@ -1003,6 +1055,29 @@ async fn get_status(State(ws): State<WebState>) -> Json<serde_json::Value> {
 async fn get_history() -> Json<serde_json::Value> {
     let events = clonesvc::history::load_and_prune(&clonesvc::history::history_path(), 30, 500);
     Json(serde_json::json!({ "events": events }))
+}
+
+/// Stage 6: the durable task queue — pending per-PC switch operations with their
+/// retry state, read from the persisted switch store (survives restart). A PC
+/// with no pending_clone has no queued switch and is omitted.
+async fn get_tasks(State(ws): State<WebState>) -> Json<serde_json::Value> {
+    let d = ws.deferred.read().await;
+    let tasks: Vec<serde_json::Value> = d
+        .iter()
+        .filter_map(|(pc, st)| {
+            st.pending_clone.clone()?;
+            Some(serde_json::json!({
+                "pc": pc,
+                "kind": "switch",
+                "pending_clone": st.pending_clone,
+                "status": st.status,
+                "attempts": st.consecutive_failures,
+                "breaker_open_until": st.breaker_open_until,
+                "confirmed": st.confirmed,
+            }))
+        })
+        .collect();
+    Json(serde_json::json!({ "tasks": tasks }))
 }
 
 #[cfg(test)]
