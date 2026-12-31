@@ -89,8 +89,8 @@ pub trait TrueNasApi: Send + Sync {
     async fn dataset_referenced(&self, dataset: &str) -> Option<u64>;
     /// (used, referenced) bytes of a snapshot (source-change gate signal pair).
     async fn snapshot_props(&self, dataset: &str, snapshot: &str) -> Option<(u64, u64)>;
-    /// free bytes of a pool (capacity pre-check).
-    async fn pool_free_bytes(&self, pool: &str) -> Option<u64>;
+    /// (free, size) bytes of a pool (capacity pre-check).
+    async fn pool_space(&self, pool: &str) -> Option<(u64, u64)>;
     /// list iSCSI extents (id, name, disk) — which clones are in use
     async fn extent_list(&self) -> Vec<Extent>;
     /// delete a dataset (ZVOL clone) by name
@@ -190,8 +190,8 @@ impl TrueNasApi for MockTrueNas {
         self.log("snapshot_props");
         None
     }
-    async fn pool_free_bytes(&self, _pool: &str) -> Option<u64> {
-        self.log("pool_free_bytes");
+    async fn pool_space(&self, _pool: &str) -> Option<(u64, u64)> {
+        self.log("pool_space");
         None
     }
     async fn extent_list(&self) -> Vec<Extent> {
@@ -723,13 +723,17 @@ impl TrueNasApi for ReqwestTrueNas {
         }
     }
 
-    async fn pool_free_bytes(&self, pool: &str) -> Option<u64> {
+    async fn pool_space(&self, pool: &str) -> Option<(u64, u64)> {
         match self.get("/pool").await {
             Ok(r) => {
                 let v: serde_json::Value = r.json().await.unwrap_or_default();
                 v.as_array()
                     .and_then(|a| a.iter().find(|p| p["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(pool))))
-                    .and_then(|p| p["free"].as_u64())
+                    .and_then(|p| {
+                        let free = p["free"].as_u64()?;
+                        let size = p["size"].as_u64()?;
+                        Some((free, size))
+                    })
             }
             Err(_) => None,
         }
@@ -1132,11 +1136,15 @@ impl TrueNasApi for WsTrueNas {
             })
     }
 
-    async fn pool_free_bytes(&self, pool: &str) -> Option<u64> {
+    async fn pool_space(&self, pool: &str) -> Option<(u64, u64)> {
         let rows = self.query("pool.query", serde_json::json!([])).await;
         rows.iter()
             .find(|p| p["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(pool)))
-            .and_then(|p| p["free"].as_u64())
+            .and_then(|p| {
+                let free = p["free"].as_u64()?;
+                let size = p["size"].as_u64()?;
+                Some((free, size))
+            })
     }
 
     async fn extent_list(&self) -> Vec<Extent> {

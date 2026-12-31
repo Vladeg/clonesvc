@@ -403,17 +403,14 @@ async fn main() {
                 continue;
             }
 
-            // Capacity pre-check: skip the cycle when the pool cannot hold a
-            // new version (clone ~= master size).
+            // Capacity pre-check: a thin clone grows from writes, not a full
+            // copy, so skip only when the pool is nearly full (<10% free).
             let pool_name = source.split('/').next().unwrap_or("").to_string();
-            if let (Some(free), Some(need)) = (
-                api.pool_free_bytes(&pool_name).await,
-                api.dataset_used_bytes(&source).await,
-            ) {
-                if free < need {
-                    tracing::warn!("pool {pool_name}: free {free} < master size {need}; skipping cycle");
+            if let Some((free, size)) = api.pool_space(&pool_name).await {
+                if size > 0 && free.saturating_mul(10) < size {
+                    tracing::warn!("pool {pool_name}: free {free} of {size} (<10%); skipping cycle");
                     let mut s = st_status.write().await;
-                    s.last_error = Some(format!("pool {}: free {} < master {}", pool_name, free, need));
+                    s.last_error = Some(format!("pool {}: free {} of {}", pool_name, free, size));
                     drop(s);
                     let notified = st_notify.notified();
                     tokio::pin!(notified);

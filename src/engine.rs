@@ -249,14 +249,36 @@ pub async fn run_cycle_online(
             pending_clone: Some(clone_dst.clone()),
             ..Default::default()
         };
+        // a manually created target has no extent: attach the new clone to it
+        let mut extent_id = t.extent_id;
+        if extent_id == 0 {
+            match api.extent_create(&format!("ext-{}", t.name), &format!("zvol/{clone_dst}")).await {
+                Ok(ext) => {
+                    extent_id = ext.id;
+                    if let Err(e) = api.targetextent_create(t.id, extent_id, 0).await {
+                        tracing::warn!("targetextent create for {} failed: {e}", t.name);
+                        continue;
+                    }
+                    if let Some(e) = api.extent_list().await.iter().find(|e| e.id == extent_id) {
+                        st.expected_extent_serial = Some(e.serial.clone());
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!("extent create for {} failed: {e}", t.name);
+                    continue;
+                }
+            }
+        }
         if is_online(&t.name) {
             st.status = "deferred".to_string();
-        } else if let Err(e) = api.extent_update_disk(t.extent_id, &format!("zvol/{clone_dst}")).await {
+        } else if let Err(e) = api.extent_update_disk(extent_id, &format!("zvol/{clone_dst}")).await {
             tracing::warn!("extent switch for {} failed: {e}", t.name);
             continue;
         } else {
             st.status = "switched".to_string();
-            st.prev_extent_path = Some(t.extent_disk.clone());
+            if !t.extent_disk.is_empty() {
+                st.prev_extent_path = Some(t.extent_disk.clone());
+            }
             st.switched_at = Some(now_secs());
         }
         updates.push((t.name.clone(), st));
@@ -904,6 +926,23 @@ mod tests {
         let pcs = discover_pcs(&m).await;
         // comment wins; empty comment falls back to the IQN host segment
         assert_eq!(pcs, vec!["b2x1".to_string(), "b2x2".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn cycle_attaches_extent_to_bare_target() {
+        let m = MockTrueNas::default();
+        let targets = vec![IscsiTarget {
+            id: 5,
+            name: "pc9".into(),
+            iqn: "iqn.pc9".into(),
+            extent_id: 0,
+            extent_disk: "".into(),
+        }];
+        let updates = run_cycle_online(&m, "Games/zvolnew", &targets, "snp-1", &[]).await.unwrap();
+        assert_eq!(updates[0].1.status, "switched");
+        let calls = m.calls.lock().unwrap();
+        assert!(calls.iter().any(|c| c.contains("extent_create ext-pc9")));
+        assert!(calls.iter().any(|c| c.contains("targetextent_create")));
     }
 
     #[tokio::test]
