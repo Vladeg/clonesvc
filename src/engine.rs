@@ -124,17 +124,25 @@ pub fn save_source_signal(path: &Path, v: u64) {
     let _ = std::fs::write(path, serde_json::to_string(&v).unwrap_or_default());
 }
 
-/// Source-change gate decision: skip minting a new version when the master did
-/// not change since the last cycle. `None` current used-bytes with a known last
-/// signal means the API is unreachable right now: skip instead of minting a
-/// spurious version. Missing on either side (first run) proceeds (bootstrap).
-/// A manual create forces the cycle through.
-pub fn gate_skip(current_used: Option<u64>, last: Option<u64>, manual: bool) -> bool {
-    match (current_used, last) {
-        (Some(cur), Some(last)) => cur == last && !manual,
-        (None, Some(_)) => !manual,
-        (Some(_), None) | (None, None) => false,
+/// Source-change gate decision (ClubFoundry-style signal): changed = the last
+/// snapshot pins diverged blocks (`snap_used > 0`) or the live zvol referenced
+/// moved since the snapshot. Missing live referenced (API hiccup) skips instead
+/// of minting a spurious version; missing snapshot info means bootstrap and
+/// proceeds. A manual create forces the cycle through.
+pub fn gate_skip(live_ref: Option<u64>, snap_props: Option<(u64, u64)>, manual: bool) -> bool {
+    if manual {
+        return false;
     }
+    let live = match live_ref {
+        Some(r) => r,
+        None => return true,
+    };
+    let (snap_used, snap_ref) = match snap_props {
+        Some(p) => p,
+        None => return false,
+    };
+    let changed = snap_used > 0 || live != snap_ref;
+    !changed && !manual
 }
 
 /// PCs that have EVER had an iSCSI session (persisted). A PC is "active" when it
@@ -487,6 +495,9 @@ pub async fn cleanup_unused(
 /// deleted, because the PC has not connected to them yet (it reconnects on reboot).
 /// `buffer_minutes` is the cleanup buffer: a clone younger than this
 /// window is kept even if unreferenced, so a rollback within the window is possible.
+/// Cap of clone deletes per cleanup pass; the rest waits for the next cycle.
+const MAX_CLEANUP_DELETES_PER_CYCLE: usize = 20;
+
 pub async fn cleanup_unused_clones(
     api: &dyn TrueNasApi,
     prefix: &str,
@@ -536,6 +547,10 @@ pub async fn cleanup_unused_clones(
         match api.dataset_delete(c).await {
             Ok(_) => deleted.push(c.clone()),
             Err(e) => tracing::warn!("delete clone {} failed: {e}", c),
+        }
+        if deleted.len() >= MAX_CLEANUP_DELETES_PER_CYCLE {
+            tracing::warn!("cleanup cap reached ({}); the rest waits for the next cycle", deleted.len());
+            break;
         }
     }
     Ok(deleted)
@@ -597,12 +612,13 @@ mod tests {
 
     #[test]
     fn gate_skip_distinguishes_unchanged_from_api_hiccup() {
-        assert!(gate_skip(Some(100), Some(100), false));
-        assert!(!gate_skip(Some(100), Some(100), true));
-        assert!(gate_skip(None, Some(100), false));
-        assert!(!gate_skip(None, Some(100), true));
-        assert!(!gate_skip(Some(100), None, false));
-        assert!(!gate_skip(None, None, false));
+        assert!(gate_skip(Some(100), Some((0, 100)), false)); // provable no-op: skip
+        assert!(!gate_skip(Some(100), Some((0, 100)), true)); // manual forces
+        assert!(!gate_skip(Some(101), Some((0, 100)), false)); // referenced moved: changed
+        assert!(!gate_skip(Some(100), Some((50, 100)), false)); // snap used > 0: changed
+        assert!(gate_skip(None, Some((0, 100)), false)); // hiccup: skip, do not mint
+        assert!(!gate_skip(None, Some((0, 100)), true)); // manual forces
+        assert!(!gate_skip(Some(100), None, false)); // bootstrap: proceed
     }
 
     #[tokio::test]
@@ -888,6 +904,23 @@ mod tests {
         let pcs = discover_pcs(&m).await;
         // comment wins; empty comment falls back to the IQN host segment
         assert_eq!(pcs, vec!["b2x1".to_string(), "b2x2".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn cleanup_caps_deletes_per_cycle() {
+        let m = MockTrueNas::default();
+        let ds: Vec<String> = (0..25).map(|i| format!("Games/cln-pc1-{i}")).collect();
+        *m.datasets.lock().unwrap() = ds;
+        *m.extents.lock().unwrap() = vec![];
+        *m.created_at.lock().unwrap() = Some(now_secs() - 3600);
+        let managed: std::collections::HashSet<String> =
+            (0..25).map(|i| format!("Games/cln-pc1-{i}")).collect();
+        let deleted =
+            cleanup_unused_clones(&m, "Games/cln-", "9", 30, &managed, &std::collections::HashSet::new())
+                .await
+                .unwrap();
+        // 25 clones, one is the keep-version (-9) -> 24 candidates, cap 20.
+        assert_eq!(deleted.len(), MAX_CLEANUP_DELETES_PER_CYCLE);
     }
 
     #[tokio::test]

@@ -85,6 +85,12 @@ pub trait TrueNasApi: Send + Sync {
     /// creation time (epoch seconds) of a dataset — used by the cleanup buffer
     /// so a just-created clone is not deleted before the rollback window closes.
     async fn dataset_created_at(&self, dataset: &str) -> Option<u64>;
+    /// referenced bytes of a live dataset (source-change gate signal pair).
+    async fn dataset_referenced(&self, dataset: &str) -> Option<u64>;
+    /// (used, referenced) bytes of a snapshot (source-change gate signal pair).
+    async fn snapshot_props(&self, dataset: &str, snapshot: &str) -> Option<(u64, u64)>;
+    /// free bytes of a pool (capacity pre-check).
+    async fn pool_free_bytes(&self, pool: &str) -> Option<u64>;
     /// list iSCSI extents (id, name, disk) — which clones are in use
     async fn extent_list(&self) -> Vec<Extent>;
     /// delete a dataset (ZVOL clone) by name
@@ -175,6 +181,18 @@ impl TrueNasApi for MockTrueNas {
     async fn dataset_created_at(&self, _dataset: &str) -> Option<u64> {
         self.log("dataset_created_at");
         *self.created_at.lock().unwrap()
+    }
+    async fn dataset_referenced(&self, _dataset: &str) -> Option<u64> {
+        self.log("dataset_referenced");
+        None
+    }
+    async fn snapshot_props(&self, _dataset: &str, _snapshot: &str) -> Option<(u64, u64)> {
+        self.log("snapshot_props");
+        None
+    }
+    async fn pool_free_bytes(&self, _pool: &str) -> Option<u64> {
+        self.log("pool_free_bytes");
+        None
     }
     async fn extent_list(&self) -> Vec<Extent> {
         self.log("extent_list");
@@ -300,6 +318,40 @@ fn find_created_at(v: &serde_json::Value, dataset: &str) -> Option<u64> {
         }
     }
     None
+}
+
+/// referenced bytes of a dataset in a `/pool/dataset` tree.
+fn find_referenced(v: &serde_json::Value, dataset: &str) -> Option<u64> {
+    if let Some(arr) = v.as_array() {
+        for item in arr {
+            let id = item["id"].as_str().or_else(|| item["name"].as_str()).unwrap_or("");
+            if id.eq_ignore_ascii_case(dataset) {
+                return item["usedbydataset"]["parsed"].as_u64().or_else(|| item["used"]["parsed"].as_u64());
+            }
+            if let Some(children) = item["children"].as_array() {
+                if let Some(n) = find_referenced(&serde_json::Value::Array(children.clone()), dataset) {
+                    return Some(n);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// (used, referenced) of a snapshot from a `/pool/snapshot` list.
+fn find_snapshot_props(v: &serde_json::Value, snapshot: &str) -> Option<(u64, u64)> {
+    v.as_array().and_then(|a| a.iter().find(|s| {
+        let name = s["snapshot_name"]
+            .as_str()
+            .or_else(|| s["name"].as_str().and_then(|n| n.rsplit_once('@').map(|(_, n)| n)))
+            .or_else(|| s["id"].as_str().and_then(|n| n.rsplit_once('@').map(|(_, n)| n)));
+        name.is_some_and(|n| n.eq_ignore_ascii_case(snapshot))
+    }))
+    .and_then(|s| {
+        let used = s["properties"]["used"]["parsed"].as_u64().or_else(|| s["used"]["parsed"].as_u64());
+        let referenced = s["properties"]["referenced"]["parsed"].as_u64().or_else(|| s["referenced"]["parsed"].as_u64());
+        Some((used?, referenced?))
+    })
 }
 
 /// Target names from iSCSI session entries: prefer `target_alias`, else the
@@ -646,6 +698,38 @@ impl TrueNasApi for ReqwestTrueNas {
             Ok(r) => {
                 let v: serde_json::Value = r.json().await.unwrap_or_default();
                 find_created_at(&v, dataset)
+            }
+            Err(_) => None,
+        }
+    }
+
+    async fn dataset_referenced(&self, dataset: &str) -> Option<u64> {
+        match self.get("/pool/dataset").await {
+            Ok(r) => {
+                let v: serde_json::Value = r.json().await.unwrap_or_default();
+                find_referenced(&v, dataset)
+            }
+            Err(_) => None,
+        }
+    }
+
+    async fn snapshot_props(&self, dataset: &str, snapshot: &str) -> Option<(u64, u64)> {
+        match self.get(&format!("/pool/snapshot?dataset={dataset}")).await {
+            Ok(r) => {
+                let v: serde_json::Value = r.json().await.unwrap_or_default();
+                find_snapshot_props(&v, snapshot)
+            }
+            Err(_) => None,
+        }
+    }
+
+    async fn pool_free_bytes(&self, pool: &str) -> Option<u64> {
+        match self.get("/pool").await {
+            Ok(r) => {
+                let v: serde_json::Value = r.json().await.unwrap_or_default();
+                v.as_array()
+                    .and_then(|a| a.iter().find(|p| p["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(pool))))
+                    .and_then(|p| p["free"].as_u64())
             }
             Err(_) => None,
         }
@@ -1020,6 +1104,39 @@ impl TrueNasApi for WsTrueNas {
         let filters = serde_json::json!([["id", "=", dataset]]);
         let rows = self.query("pool.dataset.query", filters).await;
         rows.first().and_then(|d| epoch_from_dt(&d["creation"]))
+    }
+
+    async fn dataset_referenced(&self, dataset: &str) -> Option<u64> {
+        let filters = serde_json::json!([["id", "=", dataset]]);
+        let rows = self.query("pool.dataset.query", filters).await;
+        rows.first().and_then(|d| {
+            d["usedbydataset"]["parsed"].as_u64().or_else(|| d["used"]["parsed"].as_u64())
+        })
+    }
+
+    async fn snapshot_props(&self, dataset: &str, snapshot: &str) -> Option<(u64, u64)> {
+        let filters = serde_json::json!([["dataset", "=", dataset]]);
+        let rows = self.query("pool.snapshot.query", filters).await;
+        rows.iter()
+            .find(|s| {
+                let name = s["snapshot_name"]
+                    .as_str()
+                    .or_else(|| s["name"].as_str().and_then(|n| n.rsplit_once('@').map(|(_, n)| n)))
+                    .or_else(|| s["id"].as_str().and_then(|n| n.rsplit_once('@').map(|(_, n)| n)));
+                name.is_some_and(|n| n.eq_ignore_ascii_case(snapshot))
+            })
+            .and_then(|s| {
+                let used = s["properties"]["used"]["parsed"].as_u64().or_else(|| s["used"]["parsed"].as_u64());
+                let referenced = s["properties"]["referenced"]["parsed"].as_u64().or_else(|| s["referenced"]["parsed"].as_u64());
+                Some((used?, referenced?))
+            })
+    }
+
+    async fn pool_free_bytes(&self, pool: &str) -> Option<u64> {
+        let rows = self.query("pool.query", serde_json::json!([])).await;
+        rows.iter()
+            .find(|p| p["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(pool)))
+            .and_then(|p| p["free"].as_u64())
     }
 
     async fn extent_list(&self) -> Vec<Extent> {

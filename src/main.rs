@@ -7,10 +7,10 @@ use axum::{
 use clonesvc::config::Config;
 use clonesvc::engine::{
     cleanup_unused, cleanup_unused_clones, discover_pcs, discover_targets, ensure_targets,
-    load_managed_clones, load_pc_ips, load_seen_pcs, load_source_signal, load_switch_state,
+    load_managed_clones, load_pc_ips, load_seen_pcs, load_switch_state,
     manage_switches, managed_clones_path, now_secs, online_via_ping, pc_ips_path,
     purge_inactive_clones, run_cycle_online, save_managed_clones, save_pc_ips, save_seen_pcs,
-    save_source_signal, save_switch_state, seen_pcs_path, source_signal_path, switch_state_path,
+    save_switch_state, seen_pcs_path, switch_state_path,
     PcState, PcSwitchState,
 };
 use clonesvc::ping::{next_delay_ms, ping_cycle, PingState};
@@ -145,8 +145,8 @@ async fn main() {
     let key = cfg.truenas_api_key.clone();
     // After a program update (container restart) do not mint a new clone on
     // startup: the first cycle is skipped, so new versions appear only on the
-    // schedule or via manual create. Fresh install (no signal yet) is exempt.
-    let mut skip_first_cycle = std::path::Path::new(&source_signal_path()).exists();
+    // schedule or via manual create. Fresh install (no version file yet) is exempt.
+    let mut skip_first_cycle = std::path::Path::new(&state_path()).exists();
     let mut woken = false;
 
     tokio::spawn(async move {
@@ -336,18 +336,22 @@ async fn main() {
                 }
                 continue;
             }
-            // Source-change gate: skip minting an identical version when the
-            // master zvol did not change since the last cycle, so we do not
-            // churn no-op switches. Current signal unavailable while a known
-            // signal exists (API hiccup) skips instead of minting a spurious
-            // version. Bootstrap (no signal at all) proceeds.
-            let signal_path = source_signal_path();
-            let current_used = api.dataset_used_bytes(&source).await;
-            // a manual create (notify) forces the cycle even when the master
-            // did not change; otherwise the gate would silently swallow it.
+            // Source-change gate (ClubFoundry-style signal): changed = the last
+            // snapshot pins diverged blocks (snapshot used > 0) or the live zvol
+            // referenced moved since the snapshot. Missing live referenced (API
+            // hiccup) skips instead of minting a spurious version; missing
+            // snapshot info means bootstrap and proceeds. A manual create
+            // forces the cycle through.
+            let live_ref = api.dataset_referenced(&source).await;
+            let last_ver = read_version(&state_path());
+            let snap_props = if last_ver == 0 {
+                None
+            } else {
+                api.snapshot_props(&source, &format!("snp-{last_ver}")).await
+            };
             let manual_wake = woken;
             woken = false;
-            if clonesvc::engine::gate_skip(current_used, load_source_signal(&signal_path), manual_wake) {
+            if clonesvc::engine::gate_skip(live_ref, snap_props, manual_wake) {
                 info!("source-change gate: skipping cycle (master unchanged or signal unavailable)");
                 // Cleanup still runs on gated cycles: PCs that rebooted since
                 // the last cycle switched to newer clones between cycles, so
@@ -380,6 +384,28 @@ async fn main() {
                     _ = &mut notified => { woken = true; }
                 }
                 continue;
+            }
+
+            // Capacity pre-check: skip the cycle when the pool cannot hold a
+            // new version (clone ~= master size).
+            let pool_name = source.split('/').next().unwrap_or("").to_string();
+            if let (Some(free), Some(need)) = (
+                api.pool_free_bytes(&pool_name).await,
+                api.dataset_used_bytes(&source).await,
+            ) {
+                if free < need {
+                    tracing::warn!("pool {pool_name}: free {free} < master size {need}; skipping cycle");
+                    let mut s = st_status.write().await;
+                    s.last_error = Some(format!("pool {}: free {} < master {}", pool_name, free, need));
+                    drop(s);
+                    let notified = st_notify.notified();
+                    tokio::pin!(notified);
+                    tokio::select! {
+                        _ = tokio::time::sleep(std::time::Duration::from_secs(interval.max(1) as u64 * 60)) => {}
+                        _ = &mut notified => { woken = true; }
+                    }
+                    continue;
+                }
             }
 
             let sp = state_path();
@@ -437,11 +463,7 @@ async fn main() {
                         &format!("snapshot {} switched={} deferred={}", snap_name, switched, deferred),
                     );
                     write_version(&sp, version);
-                    // record the master's used-bytes so the next cycle's
-                    // source-change gate can detect a no-op master.
-                    if let Some(cur) = current_used {
-                        save_source_signal(&signal_path, cur);
-                    }
+
                     // rollback points per PC for the status table.
                     let prevmap: std::collections::HashMap<String, String> = updates
                         .iter()
