@@ -256,8 +256,10 @@ async fn main() {
                 .filter(|t| {
                     // skip the master target: its extent points directly at the source zvol
                     // (a clone target's extent points at a cln-* / *_Clone instead).
+                    // Any managed target is maintained: a manually added target is
+                    // onboarded without waiting for a session or an initiator group.
                     let disk = t.extent_disk.trim_start_matches("zvol/");
-                    !disk.eq_ignore_ascii_case(&source) && is_managed(&t.name) && is_active(&t.name)
+                    !disk.eq_ignore_ascii_case(&source) && is_managed(&t.name)
                 })
                 .cloned()
                 .collect();
@@ -290,6 +292,16 @@ async fn main() {
             for t in &all_targets {
                 let disk = t.extent_disk.trim_start_matches("zvol/");
                 if !disk.eq_ignore_ascii_case(&source) && is_managed(&t.name) && !is_active(&t.name) {
+                    // grace: a never-connected target keeps its clone for 24h, so
+                    // a manually onboarded PC that connects later is not left on a
+                    // deleted disk; older inactivity means a spare machine.
+                    let spare = match api.dataset_created_at(&disk).await {
+                        Some(c) => now_secs().saturating_sub(c) > 24 * 3600,
+                        None => false,
+                    };
+                    if !spare {
+                        continue;
+                    }
                     let del = purge_inactive_clones(&api, &t.name, &managed_clones).await;
                     if !del.is_empty() {
                         info!("purged {} clone(s) for inactive {}", del.len(), t.name);
