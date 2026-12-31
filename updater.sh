@@ -36,14 +36,16 @@ apply_update() {
     echo "update: ${cur:-none} -> $tag"
     if docker pull "${IMAGE}:${tag}"; then
         export CLONESVC_TAG="$tag"
-        docker compose -f "$COMPOSE" up -d clonesvc || true
+        # -p clonesvc: same compose project as the host, so the named volume
+        # (clonesvc-data) and the container name match the host deployment.
+        docker compose -p clonesvc -f "$COMPOSE" up -d clonesvc || true
         sleep 15
         if curl -fsS http://localhost:3000/health >/dev/null 2>&1; then
             echo "ok: updated to $tag"
         else
             echo "health failed; rolling back to ${cur:-$tag}"
             export CLONESVC_TAG="${cur:-$tag}"
-            docker compose -f "$COMPOSE" up -d clonesvc || true
+            docker compose -p clonesvc -f "$COMPOSE" up -d clonesvc || true
         fi
     else
         echo "pull failed; will retry next interval"

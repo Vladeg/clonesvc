@@ -1,6 +1,6 @@
 services:
   clonesvc:
-    image: ghcr.io/vladeg/clonesvc:latest
+    image: ghcr.io/vladeg/clonesvc:${CLONESVC_TAG:-latest}
     container_name: clonesvc
     network_mode: host
     environment:
