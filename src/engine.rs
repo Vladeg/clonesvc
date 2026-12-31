@@ -45,6 +45,40 @@ pub fn save_switch_state(path: &Path, map: &HashMap<String, PcSwitchState>) {
     let _ = std::fs::write(path, serde_json::to_string_pretty(map).unwrap_or_default());
 }
 
+/// Clones created by the service (tracked by name). Cleanup and purge only
+/// touch tracked clones, so manual and legacy clones (old service, hand-made)
+/// survive the cleanup.
+pub fn managed_clones_path() -> PathBuf {
+    std::env::var("MANAGED_CLONES_PATH")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| "/app/data/managed_clones.json".into())
+}
+
+pub fn load_managed_clones(path: &Path) -> std::collections::HashSet<String> {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok())
+        .map(|v: Vec<String>| v.into_iter().collect())
+        .unwrap_or_default()
+}
+
+pub fn save_managed_clones(path: &Path, set: &std::collections::HashSet<String>) {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let mut v: Vec<String> = set.iter().cloned().collect();
+    v.sort();
+    let _ = std::fs::write(path, serde_json::to_string(&v).unwrap_or_default());
+}
+
+pub fn track_clones(path: &Path, names: &[String]) {
+    let mut m = load_managed_clones(path);
+    for n in names {
+        m.insert(n.clone());
+    }
+    save_managed_clones(path, &m);
+}
+
 /// Persisted last-known PC IP map: the IP
 /// is harvested from iSCSI sessions and kept so a PC whose session has dropped
 /// can still be ICMP-probed for liveness.
@@ -116,11 +150,19 @@ pub fn save_seen_pcs(path: &Path, set: &std::collections::HashSet<String>) {
 /// Purge an inactive PC: delete its clones (best-effort, force) so orphaned
 /// volumes from a machine that never connects do not accumulate. Returns the
 /// deleted clone names.
-pub async fn purge_inactive_clones(api: &dyn TrueNasApi, pc: &str) -> Vec<String> {
+pub async fn purge_inactive_clones(
+    api: &dyn TrueNasApi,
+    pc: &str,
+    managed: &std::collections::HashSet<String>,
+) -> Vec<String> {
     let prefix = format!("Games/cln-{}-", pc.to_lowercase());
     let clones = api.dataset_list(&prefix).await;
     let mut deleted = Vec::new();
     for c in &clones {
+        // manual / legacy clones are not ours to purge.
+        if !managed.contains(c) {
+            continue;
+        }
         match api.dataset_delete(c).await {
             Ok(_) => deleted.push(c.clone()),
             Err(e) => tracing::warn!("purge clone {} for inactive {} failed: {e}", c, pc),
@@ -184,6 +226,7 @@ pub async fn run_cycle(
             tracing::warn!("clone {} failed: {e}", clone_dst);
             continue;
         }
+        track_clones(&managed_clones_path(), &[clone_dst.clone()]);
         if let Err(e) = api.extent_update_disk(t.extent_id, &format!("zvol/{clone_dst}")).await {
             tracing::warn!("extent switch for {} failed: {e}", t.name);
         }
@@ -220,6 +263,7 @@ pub async fn run_cycle_online(
             tracing::warn!("clone {} failed: {e}", clone_dst);
             continue;
         }
+        track_clones(&managed_clones_path(), &[clone_dst.clone()]);
         let mut st = PcSwitchState {
             pending_clone: Some(clone_dst.clone()),
             ..Default::default()
@@ -431,6 +475,7 @@ pub async fn cleanup_unused_clones(
     prefix: &str,
     keep_version: &str,
     buffer_minutes: u64,
+    managed: &std::collections::HashSet<String>,
 ) -> Result<Vec<String>, String> {
     let clones = api.dataset_list(prefix).await;
     let extents = api.extent_list().await;
@@ -451,6 +496,10 @@ pub async fn cleanup_unused_clones(
         }
         // ... and anything an extent still references.
         if used.contains(c) {
+            continue;
+        }
+        // ... and anything not created by the service (manual / legacy clones).
+        if !managed.contains(c) {
             continue;
         }
         // ... and anything inside the cleanup-buffer window (rollback safety).
@@ -722,7 +771,12 @@ mod tests {
             Extent { id: 1, name: "e1".into(), disk: "zvol/Games/cln-pc1-2".into(), serial: String::new(), naa: String::new() },
             Extent { id: 2, name: "e2".into(), disk: "zvol/Games/cln-pc2-1".into(), serial: String::new(), naa: String::new() },
         ];
-        let deleted = cleanup_unused_clones(&m, "Games/cln-", "2", 0).await.unwrap();
+        let managed: std::collections::HashSet<String> =
+            ["Games/cln-pc1-1", "Games/cln-pc1-2", "Games/cln-pc2-1"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect();
+        let deleted = cleanup_unused_clones(&m, "Games/cln-", "2", 0, &managed).await.unwrap();
         // cln-pc1-1 orphaned (extent points at pc1-2) -> deleted.
         // cln-pc1-2 referenced -> kept. cln-pc2-1 referenced -> kept.
         assert_eq!(deleted, vec!["Games/cln-pc1-1".to_string()]);
@@ -738,7 +792,8 @@ mod tests {
             "Games/cln-pc1-3".to_string(), // current version, NOT referenced yet
         ];
         *m.extents.lock().unwrap() = vec![]; // no extent points at it (switch pending)
-        let deleted = cleanup_unused_clones(&m, "Games/cln-", "3", 0).await.unwrap();
+        let managed: std::collections::HashSet<String> = ["Games/cln-pc1-3"].iter().map(|s| s.to_string()).collect();
+        let deleted = cleanup_unused_clones(&m, "Games/cln-", "3", 0, &managed).await.unwrap();
         // just-created clone is kept even though no extent references it yet.
         assert!(deleted.is_empty());
         let calls = m.calls.lock().unwrap();
@@ -751,7 +806,8 @@ mod tests {
         *m.datasets.lock().unwrap() = vec!["Games/cln-pc1-1".to_string()];
         *m.extents.lock().unwrap() = vec![]; // orphaned
         *m.created_at.lock().unwrap() = Some(now_secs() - 60); // created 60s ago
-        let deleted = cleanup_unused_clones(&m, "Games/cln-", "9", 30).await.unwrap();
+        let managed: std::collections::HashSet<String> = ["Games/cln-pc1-1"].iter().map(|s| s.to_string()).collect();
+        let deleted = cleanup_unused_clones(&m, "Games/cln-", "9", 30, &managed).await.unwrap();
         // younger than the 30-minute buffer -> kept (rollback window).
         assert!(deleted.is_empty());
     }
@@ -762,8 +818,23 @@ mod tests {
         *m.datasets.lock().unwrap() = vec!["Games/cln-pc1-1".to_string()];
         *m.extents.lock().unwrap() = vec![]; // orphaned
         *m.created_at.lock().unwrap() = Some(now_secs() - 3600); // created 1h ago
-        let deleted = cleanup_unused_clones(&m, "Games/cln-", "9", 30).await.unwrap();
+        let managed: std::collections::HashSet<String> = ["Games/cln-pc1-1"].iter().map(|s| s.to_string()).collect();
+        let deleted = cleanup_unused_clones(&m, "Games/cln-", "9", 30, &managed).await.unwrap();
         // older than the buffer -> deleted.
+        assert_eq!(deleted, vec!["Games/cln-pc1-1".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn cleanup_keeps_untracked_manual_clone() {
+        let m = MockTrueNas::default();
+        *m.datasets.lock().unwrap() = vec![
+            "Games/cln-pc1-1".to_string(),      // tracked orphan, old -> deleted
+            "Games/cln-manual-keep".to_string(), // manual / legacy: untracked -> kept
+        ];
+        *m.extents.lock().unwrap() = vec![];
+        *m.created_at.lock().unwrap() = Some(now_secs() - 3600);
+        let managed: std::collections::HashSet<String> = ["Games/cln-pc1-1"].iter().map(|s| s.to_string()).collect();
+        let deleted = cleanup_unused_clones(&m, "Games/cln-", "9", 30, &managed).await.unwrap();
         assert_eq!(deleted, vec!["Games/cln-pc1-1".to_string()]);
     }
 }

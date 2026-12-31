@@ -7,10 +7,11 @@ use axum::{
 use clonesvc::config::Config;
 use clonesvc::engine::{
     cleanup_unused, cleanup_unused_clones, discover_pcs, discover_targets, ensure_targets,
-    load_pc_ips, load_seen_pcs, load_source_signal, load_switch_state, manage_switches, now_secs,
-    online_via_ping, pc_ips_path, purge_inactive_clones, run_cycle_online, save_pc_ips,
-    save_seen_pcs, save_source_signal, save_switch_state, seen_pcs_path, source_signal_path,
-    switch_state_path, PcState, PcSwitchState,
+    load_managed_clones, load_pc_ips, load_seen_pcs, load_source_signal, load_switch_state,
+    manage_switches, managed_clones_path, now_secs, online_via_ping, pc_ips_path,
+    purge_inactive_clones, run_cycle_online, save_managed_clones, save_pc_ips, save_seen_pcs,
+    save_source_signal, save_switch_state, seen_pcs_path, source_signal_path, switch_state_path,
+    PcState, PcSwitchState,
 };
 use clonesvc::ping::{next_delay_ms, ping_cycle, PingState};
 use clonesvc::truenas::{TrueNasApi, WsTrueNas};
@@ -251,11 +252,22 @@ async fn main() {
                 .filter(|p| is_managed(p) && is_active(p))
                 .collect();
 
+            // Tracked clones: cleanup and purge only touch service-created
+            // clones; seed with the ones currently referenced so legacy in-use
+            // clones become deletable once orphaned later.
+            let mut managed_clones = load_managed_clones(&managed_clones_path());
+            for t in &all_targets {
+                let ds = t.extent_disk.trim_start_matches("zvol/");
+                if !ds.eq_ignore_ascii_case(&source) {
+                    managed_clones.insert(ds.to_string());
+                }
+            }
+            save_managed_clones(&managed_clones_path(), &managed_clones);
             // Purge clones of managed-but-inactive PCs (never connect).
             for t in &all_targets {
                 let disk = t.extent_disk.trim_start_matches("zvol/");
                 if !disk.eq_ignore_ascii_case(&source) && is_managed(&t.name) && !is_active(&t.name) {
-                    let del = purge_inactive_clones(&api, &t.name).await;
+                    let del = purge_inactive_clones(&api, &t.name, &managed_clones).await;
                     if !del.is_empty() {
                         info!("purged {} clone(s) for inactive {}", del.len(), t.name);
                         clonesvc::history::record(
@@ -320,7 +332,7 @@ async fn main() {
                     // the old clones and their snapshots are orphaned now.
                     if cleanup {
                         let keep = read_version(&state_path()).to_string();
-                        match cleanup_unused_clones(&api, "Games/cln-", &keep, cleanup_buffer).await {
+                        match cleanup_unused_clones(&api, "Games/cln-", &keep, cleanup_buffer, &managed_clones).await {
                             Ok(del) => info!("cleanup clones: deleted {} unused", del.len()),
                             Err(e) => tracing::warn!("cleanup clones failed: {e}"),
                         }
@@ -447,7 +459,7 @@ async fn main() {
                     if cleanup {
                         // clones first: a snapshot can only be deleted after its
                         // dependent clones are gone.
-                        match cleanup_unused_clones(&api, "Games/cln-", &version.to_string(), cleanup_buffer).await {
+                        match cleanup_unused_clones(&api, "Games/cln-", &version.to_string(), cleanup_buffer, &managed_clones).await {
                             Ok(del) => info!("cleanup clones: deleted {} unused", del.len()),
                             Err(e) => tracing::warn!("cleanup clones failed: {e}"),
                         }
