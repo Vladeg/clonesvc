@@ -1,9 +1,9 @@
 # ---- сборка ----
 FROM rust:slim AS build
 WORKDIR /app
-# ring (через rustls) требует C-компилятор; в rust:slim его нет
+# native-tls (openssl-sys) требует libssl-dev + pkg-config; в rust:slim их нет
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends build-essential pkg-config \
+    && apt-get install -y --no-install-recommends build-essential pkg-config libssl-dev \
     && rm -rf /var/lib/apt/lists/*
 COPY . .
 RUN cargo build --release
