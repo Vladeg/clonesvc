@@ -64,7 +64,7 @@ cd "$DIR"
 cat > docker-compose.yml <<'YML'
 services:
   clonesvc:
-    image: ghcr.io/vladeg/clonesvc:latest
+    image: ghcr.io/vladeg/clonesvc:${CLONESVC_TAG:-latest}
     container_name: clonesvc
     network_mode: host
     environment:
@@ -87,6 +87,7 @@ services:
       - /var/run/docker.sock:/var/run/docker.sock
       - ./docker-compose.yml:/compose/docker-compose.yml:ro
       - ./.env:/compose/.env:ro
+      - clonesvc-data:/data
     restart: unless-stopped
 volumes:
   clonesvc-data:
