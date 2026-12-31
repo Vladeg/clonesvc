@@ -634,7 +634,7 @@ async function refresh(){
     const r=await fetch('/api/status'); const s=await r.json();
     if(s.server_now){ skew=s.server_now-Math.floor(Date.now()/1000); }
     let html='';
-    if(s.last_cycle) html+=`Последний цикл: <b>${s.last_cycle.snapshot}</b>, ПК: ${s.last_cycle.cloned_pcs}, время: ${new Date(s.last_cycle.at*1000).toLocaleString()}`;
+    if(s.last_cycle) html+=`Последний цикл: <b>${s.last_cycle.snapshot}</b>, ПК: ${s.last_cycle.cloned_pcs}, время: ${new Date((s.last_cycle.at-skew)*1000).toLocaleString()}`;
     else html+='Цикл ещё не выполнялся';
     if(s.last_error) html+=` <span class="err">Ошибка: ${s.last_error}</span>`;
     if(s.memory_kb) html+=`<br>Память: ${(s.memory_kb/1024).toFixed(1)} МБ`;
