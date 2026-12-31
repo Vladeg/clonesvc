@@ -500,9 +500,13 @@ async fn main() {
                         pc_states.push(PcState { name: t.name.clone(), current_version: Some(snap_name.clone()) });
                     }
                     // publish runtime status for /api/status: the live clone per
-                    // PC (from the extent) and its creation time.
+                    // PC (from the extent) and its creation time. All PCs are
+                    // listed, not only the managed ones.
                     let mut pcs_vec = Vec::new();
-                    for t in targets.iter() {
+                    for t in all_targets.iter().filter(|t| {
+                        let disk = t.extent_disk.trim_start_matches("zvol/");
+                        !disk.eq_ignore_ascii_case(&source)
+                    }) {
                         let ds = t.extent_disk.trim_start_matches("zvol/").to_string();
                         let leaf = ds.rsplit('/').next().unwrap_or("").to_string();
                         let created = api.dataset_created_at(&ds).await;
@@ -971,7 +975,15 @@ async fn post_create(
         .unwrap_or_default();
     {
         let mut cur = ws.config.write().await;
-        cur.managed_pcs = pcs;
+        // an empty managed_pcs means "all": keep it empty so every PC stays
+        // maintained; a restricted list grows by the checked ones.
+        if !cur.managed_pcs.is_empty() {
+            for p in &pcs {
+                if !cur.managed_pcs.iter().any(|m| m.eq_ignore_ascii_case(p)) {
+                    cur.managed_pcs.push(p.clone());
+                }
+            }
+        }
         if let Err(e) = cur.save(&ws.config_path) {
             tracing::warn!("config save failed: {e}");
         }
