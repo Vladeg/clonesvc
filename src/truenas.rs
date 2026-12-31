@@ -535,7 +535,7 @@ impl TrueNasApi for ReqwestTrueNas {
     }
 
     async fn extent_create(&self, name: &str, disk: &str) -> Result<Extent, String> {
-        let body = serde_json::json!({ "name": name, "type": "DISK", "disk": disk, "logical_block_size": LB_SIZE });
+        let body = serde_json::json!({ "name": name, "type": "DISK", "disk": disk, "blocksize": LB_SIZE });
         let res = match self.post_json("/iscsi/extent", &body).await {
             Ok(r) => r,
             // idempotent: extent with this name already exists (partial prior run) — reuse it.
@@ -772,7 +772,7 @@ impl TrueNasApi for ReqwestTrueNas {
     }
 
     async fn extent_update_disk(&self, extent_id: i64, disk: &str) -> Result<(), String> {
-        let body = serde_json::json!({ "disk": disk, "logical_block_size": LB_SIZE });
+        let body = serde_json::json!({ "disk": disk, "blocksize": LB_SIZE });
         self.put_json(&format!("/iscsi/extent/id/{extent_id}"), &body).await?;
         Ok(())
     }
@@ -999,7 +999,7 @@ impl TrueNasApi for WsTrueNas {
         let res = self
             .call(
                 "iscsi.extent.create",
-                serde_json::json!([{ "name": name, "type": "DISK", "disk": disk, "logical_block_size": LB_SIZE }]),
+                serde_json::json!([{ "name": name, "type": "DISK", "disk": disk, "blocksize": LB_SIZE }]),
             )
             .await;
         match res {
@@ -1179,7 +1179,7 @@ impl TrueNasApi for WsTrueNas {
         // two positional args: the extent id and the update object.
         self.call(
             "iscsi.extent.update",
-            serde_json::json!([extent_id, { "disk": disk, "logical_block_size": LB_SIZE }]),
+            serde_json::json!([extent_id, { "disk": disk, "blocksize": LB_SIZE }]),
         )
         .await?;
         Ok(())
