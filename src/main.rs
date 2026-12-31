@@ -683,20 +683,18 @@ async fn dashboard() -> Html<&'static str> {
 let managedSet=new Set();
 let lastAvail='';
 function sortNames(arr){ return arr.slice().sort((a,b)=>a.localeCompare(b, undefined, { numeric: true })); }
-let skew=0;
-function nowServer(){ return Math.floor(Date.now()/1000)+skew; }
-function fmtAgo(ts){
-  if(!ts) return '—';
-  const d=nowServer()-ts;
+function fmtAgo(ts,now){
+  if(!ts||!now) return '—';
+  const d=now-ts;
   if(d<0) return '—';
   if(d<60) return d+' с назад';
   if(d<3600) return Math.floor(d/60)+' мин назад';
   if(d<86400) return Math.floor(d/3600)+' ч '+Math.floor((d%3600)/60)+' мин назад';
   return Math.floor(d/86400)+' дн назад';
 }
-function fmtUntil(ts){
-  if(!ts) return '—';
-  const d=ts-nowServer();
+function fmtUntil(ts,now){
+  if(!ts||!now) return '—';
+  const d=ts-now;
   if(d<=0) return 'скоро';
   if(d<60) return d+' с';
   if(d<3600) return Math.floor(d/60)+' мин';
@@ -717,17 +715,17 @@ function renderPcList(available){
 async function refresh(){
   try{
     const r=await fetch('/api/status'); const s=await r.json();
-    if(s.server_now){ skew=s.server_now-Math.floor(Date.now()/1000); }
+    
     let html='';
-    if(s.last_cycle) html+=`Последний цикл: <b>${s.last_cycle.snapshot}</b>, ПК: ${s.last_cycle.cloned_pcs}, время: ${new Date((s.last_cycle.at-skew)*1000).toLocaleString()}`;
+    if(s.last_cycle) html+=`Последний цикл: <b>${s.last_cycle.snapshot}</b>, ПК: ${s.last_cycle.cloned_pcs}, время: ${new Date(s.last_cycle.at*1000).toLocaleString()}`;
     else html+='Цикл ещё не выполнялся';
     if(s.last_error) html+=` <span class="err">Ошибка: ${s.last_error}</span>`;
     if(s.memory_kb) html+=`<br>Память: ${(s.memory_kb/1024).toFixed(1)} МБ`;
-    if(s.next_update_at) html+=`<br>Следующее обновление через: <b>${fmtUntil(s.next_update_at)}</b>`;
+    if(s.next_update_at) html+=`<br>Следующее обновление через: <b>${fmtUntil(s.next_update_at,s.now)}</b>`;
     document.getElementById('status').innerHTML=html;
     const pcs=(s.pcs||[]).slice().sort((a,b)=>a.name.localeCompare(b.name, undefined, { numeric: true }));
     const tb=document.querySelector('#pcs tbody'); tb.innerHTML='';
-    pcs.forEach(p=>{ const tr=document.createElement('tr'); tr.innerHTML=`<td>${p.name}</td><td>${p.version||'—'}</td><td>${fmtAgo(p.created_at)}</td><td>${fmtUntil(s.next_update_at)}</td><td>${p.rollback?`<button data-rb="${p.name}">Откат</button>`:''}</td>`; tb.appendChild(tr); });
+    pcs.forEach(p=>{ const tr=document.createElement('tr'); tr.innerHTML=`<td>${p.name}</td><td>${p.version||'—'}</td><td>${fmtAgo(p.created_at,s.now)}</td><td>${fmtUntil(s.next_update_at,s.now)}</td><td>${p.rollback?`<button data-rb="${p.name}">Откат</button>`:''}</td>`; tb.appendChild(tr); });
     const avail=(s.available_pcs||[]);
     const key=avail.join(',');
     if(key!==lastAvail){ lastAvail=key; renderPcList(avail); }
@@ -992,6 +990,8 @@ async fn get_status(State(ws): State<WebState>) -> Json<serde_json::Value> {
     let s = ws.status.read().await;
     let mut val = serde_json::to_value(&*s).unwrap_or_default();
     val["memory_kb"] = serde_json::json!(read_rss_kb());
+    // server clock: the dashboard must not trust the local machine's clock
+    val["now"] = serde_json::json!(now_secs());
     // server clock epoch: the dashboard corrects its countdown for the
     // server-vs-browser clock offset with it.
     val["server_now"] = serde_json::json!(now_secs());
