@@ -742,9 +742,11 @@ async function loadCfg(){
   document.querySelector('[name=source_zvol]').value=c.source_zvol;
   document.querySelector('[name=cleanup_enabled]').checked=!!c.cleanup_enabled;
   document.querySelector('[name=auto_update]').checked=!!c.auto_update;
-  managedSet=new Set((c.managed_pcs||[]).map(s=>s.toLowerCase()));
   const s=await (await fetch('/api/status')).json();
+  // default: every PC checked; the checked set is what submit writes as managed
+  managedSet=new Set((s.available_pcs||[]).map(x=>x.toLowerCase()));
   renderPcList(s.available_pcs||[]);
+  document.getElementById('all-pcs').checked=true;
 }
 document.getElementById('cfg').addEventListener('submit',async ev=>{
   ev.preventDefault();
