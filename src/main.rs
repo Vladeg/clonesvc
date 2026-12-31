@@ -241,9 +241,14 @@ async fn main() {
                 seen.insert(n.clone());
             }
             save_seen_pcs(&seen_path, &seen);
+            // an initiator group is the admin's intent: a PC with a group is
+            // maintained even before its first iSCSI session (onboarding), so
+            // new PCs get their target+clone without a chicken-and-egg login.
+            let group_names: std::collections::HashSet<String> =
+                raw_pcs.iter().map(|p| p.to_lowercase()).collect();
             let is_active = |name: &str| {
                 let l = name.to_lowercase();
-                session_names.contains(&l) || seen.contains(&l)
+                session_names.contains(&l) || seen.contains(&l) || group_names.contains(&l)
             };
 
             let targets: Vec<_> = all_targets
