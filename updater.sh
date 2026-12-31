@@ -6,6 +6,7 @@
 set -eu
 
 IMAGE="${GHCR_IMAGE:-ghcr.io/OWNER/clonesvc}"
+UPD_IMAGE="${UPD_IMAGE:-ghcr.io/vladeg/clonesvc-updater}"
 REPO="${IMAGE#ghcr.io/}"
 INTERVAL="${UPDATE_INTERVAL:-3600}"
 COMPOSE="/compose/docker-compose.yml"
@@ -52,8 +53,23 @@ apply_update() {
     fi
 }
 
+# Self-update the updater container itself. The recreation cannot run inside
+# the container it replaces (it dies mid-command), so a throwaway helper
+# container from the new image performs rm+run after a short delay.
+self_update() {
+    docker pull "$UPD_IMAGE:latest" >/dev/null 2>&1 || return 0
+    new_id=$(docker image inspect -f '{{.Id}}' "$UPD_IMAGE:latest" 2>/dev/null || echo "")
+    self_id=$(docker inspect -f '{{.Image}}' clonesvc-updater 2>/dev/null || echo "")
+    [ -n "$new_id" ] && [ "$new_id" = "$self_id" ] && return 0
+    hostdir=$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/compose/docker-compose.yml"}}{{.Source}}{{end}}{{end}}' clonesvc-updater 2>/dev/null | xargs dirname 2>/dev/null || echo "")
+    [ -n "$hostdir" ] || hostdir=/mnt/Games/clonesvc
+    docker run -d --rm --network host -v /var/run/docker.sock:/var/run/docker.sock "$UPD_IMAGE:latest" \
+        sh -c "sleep 5; docker rm -f clonesvc-updater; docker run -d --name clonesvc-updater --network host --restart unless-stopped -v /var/run/docker.sock:/var/run/docker.sock -v '$hostdir/docker-compose.yml:/compose/docker-compose.yml:ro' -v '$hostdir/.env:/compose/.env:ro' -v clonesvc-data:/data -e GHCR_IMAGE='$IMAGE' -e UPDATE_INTERVAL='$INTERVAL' '$UPD_IMAGE:latest'" >/dev/null || true
+}
+
 last_check=0
 while true; do
+    self_update
     now=$(date +%s)
     if [ -f "$REQ" ]; then
         tag=$(jq -r '.tag // ""' "$REQ" 2>/dev/null || echo "")
