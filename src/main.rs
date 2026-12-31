@@ -143,6 +143,7 @@ async fn main() {
     // startup: the first cycle is skipped, so new versions appear only on the
     // schedule or via manual create. Fresh install (no signal yet) is exempt.
     let mut skip_first_cycle = std::path::Path::new(&source_signal_path()).exists();
+    let mut woken = false;
 
     tokio::spawn(async move {
         let api = WsTrueNas::new(&host, &key);
@@ -214,7 +215,6 @@ async fn main() {
                 let mut s = st_status.write().await;
                 s.available_pcs = available;
                 s.pcs = pcs_vec;
-                s.next_update_at = Some(now_secs() + u64::from(interval.max(1)) * 60);
             }
             // Active-PC detection: only create clones for PCs that
             // have an iSCSI session now or have EVER had one. A spare machine with
@@ -301,7 +301,7 @@ async fn main() {
                 tokio::pin!(notified);
                 tokio::select! {
                     _ = tokio::time::sleep(std::time::Duration::from_secs(interval.max(1) as u64 * 60)) => {}
-                    _ = &mut notified => {}
+                    _ = &mut notified => { woken = true; }
                 }
                 continue;
             }
@@ -314,7 +314,7 @@ async fn main() {
                 tokio::pin!(notified);
                 tokio::select! {
                     _ = tokio::time::sleep(std::time::Duration::from_secs(interval.max(1) as u64 * 60)) => {}
-                    _ = &mut notified => {}
+                    _ = &mut notified => { woken = true; }
                 }
                 continue;
             }
@@ -324,8 +324,12 @@ async fn main() {
             // API error) is treated as "changed" so a real update is never skipped.
             let signal_path = source_signal_path();
             let current_used = api.dataset_used_bytes(&source).await;
+            // a manual create (notify) forces the cycle even when the master
+            // did not change; otherwise the gate would silently swallow it.
+            let manual_wake = woken;
+            woken = false;
             if let (Some(cur), Some(last)) = (current_used, load_source_signal(&signal_path)) {
-                if cur == last {
+                if cur == last && !manual_wake {
                     info!("source-change gate: master unchanged ({} bytes), skipping cycle", cur);
                     // Cleanup still runs on gated cycles: PCs that rebooted since
                     // the last cycle switched to newer clones between cycles, so
@@ -355,7 +359,7 @@ async fn main() {
                     tokio::pin!(notified);
                     tokio::select! {
                         _ = tokio::time::sleep(std::time::Duration::from_secs(interval.max(1) as u64 * 60)) => {}
-                        _ = &mut notified => {}
+                        _ = &mut notified => { woken = true; }
                     }
                     continue;
                 }
@@ -455,6 +459,9 @@ async fn main() {
                         });
                         s.last_error = None;
                         s.pcs = pcs_vec;
+                        // the countdown is anchored to the last real cycle:
+                        // clone creation time + interval, not to every loop pass
+                        s.next_update_at = Some(now_secs() + u64::from(interval.max(1)) * 60);
                     }
                     if cleanup {
                         // clones first: a snapshot can only be deleted after its
