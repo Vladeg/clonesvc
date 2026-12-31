@@ -159,6 +159,11 @@ async fn main() {
             let mut available: Vec<String> = Vec::new();
             let mut seen = std::collections::HashSet::new();
             for t in &all_targets {
+                // the master target is not a PC: hide it from the manual-create list
+                let disk = t.extent_disk.trim_start_matches("zvol/");
+                if disk.eq_ignore_ascii_case(&source) {
+                    continue;
+                }
                 if seen.insert(t.name.to_lowercase()) {
                     available.push(t.name.clone());
                 }
@@ -292,6 +297,30 @@ async fn main() {
             if let (Some(cur), Some(last)) = (current_used, load_source_signal(&signal_path)) {
                 if cur == last {
                     info!("source-change gate: master unchanged ({} bytes), skipping cycle", cur);
+                    // Cleanup still runs on gated cycles: PCs that rebooted since
+                    // the last cycle switched to newer clones between cycles, so
+                    // the old clones and their snapshots are orphaned now.
+                    if cleanup {
+                        let keep = read_version(&state_path()).to_string();
+                        match cleanup_unused_clones(&api, "Games/cln-", &keep, cleanup_buffer).await {
+                            Ok(del) => info!("cleanup clones: deleted {} unused", del.len()),
+                            Err(e) => tracing::warn!("cleanup clones failed: {e}"),
+                        }
+                        let mut gstates: Vec<PcState> = Vec::new();
+                        for t in &all_targets {
+                            let ds = t.extent_disk.trim_start_matches("zvol/");
+                            if ds.eq_ignore_ascii_case(&source) {
+                                continue;
+                            }
+                            if let Some(ver) = ds.rsplit('-').next().filter(|v| !v.is_empty()) {
+                                gstates.push(PcState { name: t.name.clone(), current_version: Some(format!("snp-{ver}")) });
+                            }
+                        }
+                        match cleanup_unused(&api, &source, &gstates).await {
+                            Ok(del) => info!("cleanup snapshots: deleted {} old", del.len()),
+                            Err(e) => tracing::warn!("cleanup snapshots failed: {e}"),
+                        }
+                    }
                     let notified = st_notify.notified();
                     tokio::pin!(notified);
                     tokio::select! {
