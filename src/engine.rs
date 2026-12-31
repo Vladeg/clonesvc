@@ -124,6 +124,19 @@ pub fn save_source_signal(path: &Path, v: u64) {
     let _ = std::fs::write(path, serde_json::to_string(&v).unwrap_or_default());
 }
 
+/// Source-change gate decision: skip minting a new version when the master did
+/// not change since the last cycle. `None` current used-bytes with a known last
+/// signal means the API is unreachable right now: skip instead of minting a
+/// spurious version. Missing on either side (first run) proceeds (bootstrap).
+/// A manual create forces the cycle through.
+pub fn gate_skip(current_used: Option<u64>, last: Option<u64>, manual: bool) -> bool {
+    match (current_used, last) {
+        (Some(cur), Some(last)) => cur == last && !manual,
+        (None, Some(_)) => !manual,
+        (Some(_), None) | (None, None) => false,
+    }
+}
+
 /// PCs that have EVER had an iSCSI session (persisted). A PC is "active" when it
 /// has a session now or is in this set — inactive PCs (never connected, e.g. a
 /// spare machine with a target but no initiator login) get no clone and are purged.
@@ -193,49 +206,9 @@ pub fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
-#[derive(Debug, PartialEq)]
-pub struct CycleResult {
-    pub snapshot_name: String,
-    pub cloned_pcs: usize,
-}
-
 /// Discover PCs from existing iSCSI targets on TrueNAS (no manual PC list needed).
 pub async fn discover_targets(api: &dyn TrueNasApi) -> Vec<IscsiTarget> {
     api.iscsi_target_list().await
-}
-
-/// Один цикл: снапшот мастера → для каждого найденного таргета клон + переключение
-/// его экстента на новый клон (switch). Идемпотентен: переиспользует существующий
-/// снапшот. НИЧЕГО не удаляет — очистка отдельная, по флагу.
-pub async fn run_cycle(
-    api: &dyn TrueNasApi,
-    source_zvol: &str,
-    targets: &[IscsiTarget],
-    snapshot_name: &str,
-) -> Result<CycleResult, String> {
-    let existing = api.snapshot_list(source_zvol).await;
-    let snap = match existing.iter().find(|s| s.name == snapshot_name) {
-        Some(s) => s.clone(),
-        None => api.snapshot_create(source_zvol, snapshot_name).await?,
-    };
-    let mut cloned = 0usize;
-    for t in targets {
-        let ver = snapshot_name.trim_start_matches("snp-");
-        let clone_dst = format!("Games/cln-{}-{}", t.name, ver);
-        if let Err(e) = api.snapshot_clone(&snap.id, &clone_dst).await {
-            tracing::warn!("clone {} failed: {e}", clone_dst);
-            continue;
-        }
-        track_clones(&managed_clones_path(), &[clone_dst.clone()]);
-        if let Err(e) = api.extent_update_disk(t.extent_id, &format!("zvol/{clone_dst}")).await {
-            tracing::warn!("extent switch for {} failed: {e}", t.name);
-        }
-        cloned += 1;
-    }
-    Ok(CycleResult {
-        snapshot_name: snap.name,
-        cloned_pcs: cloned,
-    })
 }
 
 /// Online-aware cycle: prestage a clone for every target. Online PCs are deferred
@@ -294,6 +267,7 @@ pub async fn manage_switches(
     online: &[String],
     targets: &[IscsiTarget],
     now: u64,
+    buffer_minutes: u64,
 ) -> Vec<String> {
     let mut extents = api.extent_list().await;
     let is_online = |name: &str| online.iter().any(|o| o.eq_ignore_ascii_case(name));
@@ -344,9 +318,17 @@ pub async fn manage_switches(
                     if verified {
                         if let Some(prev) = state.prev_extent_path.clone() {
                             let old_clone = prev.trim_start_matches("zvol/");
-                            match api.dataset_delete(&old_clone).await {
-                                Ok(_) => info!("verified {}: cleaned old clone {}", pc, old_clone),
-                                Err(e) => tracing::warn!("cleanup old clone for {} failed: {e}", pc),
+                            // cleanup-buffer window: a young clone is kept for rollback
+                            let young = buffer_minutes > 0
+                                && api.dataset_created_at(&old_clone).await
+                                    .map_or(false, |c| now.saturating_sub(c) < buffer_minutes * 60);
+                            if young {
+                                tracing::info!("verify {}: old clone {} kept (cleanup buffer)", pc, old_clone);
+                            } else {
+                                match api.dataset_delete(&old_clone).await {
+                                    Ok(_) => info!("verified {}: cleaned old clone {}", pc, old_clone),
+                                    Err(e) => tracing::warn!("cleanup old clone for {} failed: {e}", pc),
+                                }
                             }
                         }
                         state.status = "in_sync".to_string();
@@ -367,6 +349,9 @@ pub async fn manage_switches(
                                 Ok(_) => {
                                     tracing::warn!("rolled back {} to previous clone (timeout)", pc);
                                     state.status = "deferred".to_string();
+                                    // drop the pending clone, else the next tick
+                                    // switches to it again and undoes the rollback
+                                    state.pending_clone = None;
                                     state.switched_at = None;
                                     history::record(&history::history_path(), "rollback", Some(pc), "rolled back to previous clone (timeout)");
                                     changed.push(pc.clone());
@@ -403,7 +388,8 @@ pub async fn discover_pcs(api: &dyn TrueNasApi) -> Vec<String> {
             }
         } else {
             for i in &g.initiators {
-                pcs.push(i.clone());
+                // an IQN ends with the host name: keep that segment only
+                pcs.push(i.rsplit(':').next().unwrap_or(i).to_string());
             }
         }
     }
@@ -538,9 +524,9 @@ mod tests {
     #[tokio::test]
     async fn cycle_creates_snapshot_and_switches_each_target() {
         let m = MockTrueNas::default();
-        let res = run_cycle(&m, "Games/zvolnew", &two_targets(), "snp-test").await.unwrap();
-        assert_eq!(res.snapshot_name, "snp-test");
-        assert_eq!(res.cloned_pcs, 2);
+        let updates = run_cycle_online(&m, "Games/zvolnew", &two_targets(), "snp-test", &[]).await.unwrap();
+        assert_eq!(updates.len(), 2);
+        assert!(updates.iter().all(|(_, st)| st.status == "switched"));
 
         let calls = m.calls.lock().unwrap();
         // snapshot_list + snapshot_create + (snapshot_clone + extent_update_disk) * 2 = 2 + 4 = 6
@@ -559,8 +545,8 @@ mod tests {
         let m = MockTrueNas::default();
         *m.snapshots.lock().unwrap() =
             vec![Snapshot { id: "Games/zvolnew@snp-dup".into(), name: "snp-dup".into() }];
-        let res = run_cycle(&m, "Games/zvolnew", &two_targets(), "snp-dup").await.unwrap();
-        assert_eq!(res.snapshot_name, "snp-dup");
+        let updates = run_cycle_online(&m, "Games/zvolnew", &two_targets(), "snp-dup", &[]).await.unwrap();
+        assert_eq!(updates.len(), 2);
         let calls = m.calls.lock().unwrap();
         assert!(!calls.iter().any(|c| c.contains("snapshot_create")), "повторный запуск не плодит снапшот");
         assert!(calls.iter().any(|c| c.contains("snapshot_clone")));
@@ -570,11 +556,21 @@ mod tests {
     #[tokio::test]
     async fn cycle_with_no_targets_only_snapshots() {
         let m = MockTrueNas::default();
-        let res = run_cycle(&m, "Games/zvolnew", &[], "snp-x").await.unwrap();
-        assert_eq!(res.cloned_pcs, 0);
+        let updates = run_cycle_online(&m, "Games/zvolnew", &[], "snp-x", &[]).await.unwrap();
+        assert!(updates.is_empty());
         let calls = m.calls.lock().unwrap();
         // snapshot_list + snapshot_create, без клонов/переключений
         assert_eq!(calls.len(), 2);
+    }
+
+    #[test]
+    fn gate_skip_distinguishes_unchanged_from_api_hiccup() {
+        assert!(gate_skip(Some(100), Some(100), false));
+        assert!(!gate_skip(Some(100), Some(100), true));
+        assert!(gate_skip(None, Some(100), false));
+        assert!(!gate_skip(None, Some(100), true));
+        assert!(!gate_skip(Some(100), None, false));
+        assert!(!gate_skip(None, None, false));
     }
 
     #[tokio::test]
@@ -611,7 +607,7 @@ mod tests {
             },
         );
         // pc1 offline -> switch extent to pending clone, save prev path.
-        manage_switches(&m, &mut store, &[], &targets, now_secs()).await;
+        manage_switches(&m, &mut store, &[], &targets, now_secs(), 0).await;
         assert_eq!(store["pc1"].status, "switched");
         assert_eq!(store["pc1"].prev_extent_path.as_deref(), Some("zvol/old1"));
         let calls = m.calls.lock().unwrap();
@@ -642,7 +638,7 @@ mod tests {
             },
         );
         // pc1 online + extent disk/serial match -> VERIFY passes: clean old clone, in_sync.
-        manage_switches(&m, &mut store, &["pc1".to_string()], &targets, now_secs()).await;
+        manage_switches(&m, &mut store, &["pc1".to_string()], &targets, now_secs(), 0).await;
         assert_eq!(store["pc1"].status, "in_sync");
         assert!(store["pc1"].prev_extent_path.is_none());
         let calls = m.calls.lock().unwrap();
@@ -672,7 +668,7 @@ mod tests {
                 expected_extent_serial: Some("ser1".into()),
             },
         );
-        manage_switches(&m, &mut store, &["pc1".to_string()], &targets, now_secs()).await;
+        manage_switches(&m, &mut store, &["pc1".to_string()], &targets, now_secs(), 0).await;
         // not verified -> stays switched, old clone NOT cleaned.
         assert_eq!(store["pc1"].status, "switched");
         let calls = m.calls.lock().unwrap();
@@ -837,7 +833,8 @@ mod tests {
             IscsiInitiator { id: 3, initiators: vec!["iqn.2005-01.x:b2x2".to_string()], comment: "".to_string() },
         ];
         let pcs = discover_pcs(&m).await;
-        assert_eq!(pcs, vec!["b2x1".to_string(), "iqn.2005-01.x:b2x2".to_string()]);
+        // comment wins; empty comment falls back to the IQN host segment
+        assert_eq!(pcs, vec!["b2x1".to_string(), "b2x2".to_string()]);
     }
 
     #[tokio::test]

@@ -2,23 +2,15 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
-pub struct Pc {
-    pub name: String,
-    pub iqn: String,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Config {
     pub source_zvol: String,
     pub interval_minutes: u32,
     pub truenas_host: String,
+    /// Secret: always taken from env, never written to the config file.
+    #[serde(default, skip_serializing)]
     pub truenas_api_key: String,
     pub port: u16,
-    #[serde(default)]
-    pub pcs: Vec<Pc>,
     pub auto_update: bool,
-    #[serde(default)]
-    pub update_window: Option<String>,
     /// Автоматически удалять старые снапшоты/клоны, которые ни один ПК не использует.
     /// По умолчанию выключено — старые_objects остаются, пока не удалены вручную.
     pub cleanup_enabled: bool,
@@ -44,9 +36,7 @@ impl Default for Config {
             truenas_host: "http://localhost".to_string(),
             truenas_api_key: String::new(),
             port: 3000,
-            pcs: Vec::new(),
             auto_update: true,
-            update_window: Some("00:00-05:00".to_string()),
             cleanup_enabled: true,
             managed_pcs: Vec::new(),
             cleanup_buffer_minutes: default_cleanup_buffer_minutes(),
@@ -174,14 +164,12 @@ mod tests {
             interval_minutes: 120,
             ..Config::default()
         };
-        c.pcs
-            .push(Pc { name: "pc1".to_string(), iqn: "iqn.test.pc1".to_string() });
+        c.managed_pcs.push("pc1".to_string());
         c.save(&path).unwrap();
         let loaded = Config::load(&path).unwrap();
         assert_eq!(loaded.source_zvol, "Games/test");
         assert_eq!(loaded.interval_minutes, 120);
-        assert_eq!(loaded.pcs.len(), 1);
-        assert_eq!(loaded.pcs[0].name, "pc1");
+        assert_eq!(loaded.managed_pcs, vec!["pc1".to_string()]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -189,7 +177,8 @@ mod tests {
     fn json_roundtrip() {
         let c = Config { truenas_api_key: "secret".to_string(), ..Config::default() };
         let s = serde_json::to_string(&c).unwrap();
+        assert!(!s.contains("secret"), "api key must not be written");
         let d: Config = serde_json::from_str(&s).unwrap();
-        assert_eq!(d, c);
+        assert!(d.truenas_api_key.is_empty());
     }
 }

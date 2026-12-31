@@ -318,51 +318,50 @@ async fn main() {
                 }
                 continue;
             }
-            // Source-change gate: skip minting an identical version
-            // when the master zvol did not change since the last cycle, so we do
-            // not churn no-op switches. Fail OPEN: an unknown signal (first run /
-            // API error) is treated as "changed" so a real update is never skipped.
+            // Source-change gate: skip minting an identical version when the
+            // master zvol did not change since the last cycle, so we do not
+            // churn no-op switches. Current signal unavailable while a known
+            // signal exists (API hiccup) skips instead of minting a spurious
+            // version. Bootstrap (no signal at all) proceeds.
             let signal_path = source_signal_path();
             let current_used = api.dataset_used_bytes(&source).await;
             // a manual create (notify) forces the cycle even when the master
             // did not change; otherwise the gate would silently swallow it.
             let manual_wake = woken;
             woken = false;
-            if let (Some(cur), Some(last)) = (current_used, load_source_signal(&signal_path)) {
-                if cur == last && !manual_wake {
-                    info!("source-change gate: master unchanged ({} bytes), skipping cycle", cur);
-                    // Cleanup still runs on gated cycles: PCs that rebooted since
-                    // the last cycle switched to newer clones between cycles, so
-                    // the old clones and their snapshots are orphaned now.
-                    if cleanup {
-                        let keep = read_version(&state_path()).to_string();
-                        match cleanup_unused_clones(&api, "Games/cln-", &keep, cleanup_buffer, &managed_clones).await {
-                            Ok(del) => info!("cleanup clones: deleted {} unused", del.len()),
-                            Err(e) => tracing::warn!("cleanup clones failed: {e}"),
+            if clonesvc::engine::gate_skip(current_used, load_source_signal(&signal_path), manual_wake) {
+                info!("source-change gate: skipping cycle (master unchanged or signal unavailable)");
+                // Cleanup still runs on gated cycles: PCs that rebooted since
+                // the last cycle switched to newer clones between cycles, so
+                // the old clones and their snapshots are orphaned now.
+                if cleanup {
+                    let keep = read_version(&state_path()).to_string();
+                    match cleanup_unused_clones(&api, "Games/cln-", &keep, cleanup_buffer, &managed_clones).await {
+                        Ok(del) => info!("cleanup clones: deleted {} unused", del.len()),
+                        Err(e) => tracing::warn!("cleanup clones failed: {e}"),
+                    }
+                    let mut gstates: Vec<PcState> = Vec::new();
+                    for t in &all_targets {
+                        let ds = t.extent_disk.trim_start_matches("zvol/");
+                        if ds.eq_ignore_ascii_case(&source) {
+                            continue;
                         }
-                        let mut gstates: Vec<PcState> = Vec::new();
-                        for t in &all_targets {
-                            let ds = t.extent_disk.trim_start_matches("zvol/");
-                            if ds.eq_ignore_ascii_case(&source) {
-                                continue;
-                            }
-                            if let Some(ver) = ds.rsplit('-').next().filter(|v| !v.is_empty()) {
-                                gstates.push(PcState { name: t.name.clone(), current_version: Some(format!("snp-{ver}")) });
-                            }
-                        }
-                        match cleanup_unused(&api, &source, &gstates).await {
-                            Ok(del) => info!("cleanup snapshots: deleted {} old", del.len()),
-                            Err(e) => tracing::warn!("cleanup snapshots failed: {e}"),
+                        if let Some(ver) = ds.rsplit('-').next().filter(|v| !v.is_empty()) {
+                            gstates.push(PcState { name: t.name.clone(), current_version: Some(format!("snp-{ver}")) });
                         }
                     }
-                    let notified = st_notify.notified();
-                    tokio::pin!(notified);
-                    tokio::select! {
-                        _ = tokio::time::sleep(std::time::Duration::from_secs(interval.max(1) as u64 * 60)) => {}
-                        _ = &mut notified => { woken = true; }
+                    match cleanup_unused(&api, &source, &gstates).await {
+                        Ok(del) => info!("cleanup snapshots: deleted {} old", del.len()),
+                        Err(e) => tracing::warn!("cleanup snapshots failed: {e}"),
                     }
-                    continue;
                 }
+                let notified = st_notify.notified();
+                tokio::pin!(notified);
+                tokio::select! {
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(interval.max(1) as u64 * 60)) => {}
+                    _ = &mut notified => { woken = true; }
+                }
+                continue;
             }
 
             let sp = state_path();
@@ -499,6 +498,7 @@ async fn main() {
     let mon_host = cfg.truenas_host.clone();
     let mon_key = cfg.truenas_api_key.clone();
     let mon_deferred = deferred.clone();
+    let st_mon = state.clone();
     tokio::spawn(async move {
         let api = WsTrueNas::new(&mon_host, &mon_key);
         let sp = switch_state_path();
@@ -509,15 +509,18 @@ async fn main() {
             let snapshot: std::collections::HashMap<String, PcSwitchState> = mon_deferred.read().await.clone();
             if !snapshot.is_empty() {
                 let pcs: Vec<String> = snapshot.keys().cloned().collect();
-                // Harvest each PC's IP from active iSCSI sessions into the
-                // persisted map; a PC whose session has dropped keeps its last IP.
+                let rapid = ping_states.values().any(|s| s.rapid);
                 let mut ips = load_pc_ips(&ip_path);
-                for (name, ip) in api.iscsi_session_ips().await {
-                    if !ip.is_empty() {
-                        ips.insert(name.to_lowercase(), ip);
+                // Harvest IPs from active sessions only at the normal cadence;
+                // rapid ticks (a PC down for hours) just keep pinging.
+                if !rapid {
+                    for (name, ip) in api.iscsi_session_ips().await {
+                        if !ip.is_empty() {
+                            ips.insert(name.to_lowercase(), ip);
+                        }
                     }
+                    save_pc_ips(&ip_path, &ips);
                 }
-                save_pc_ips(&ip_path, &ips);
                 // Adaptive liveness: confirmed-down PCs (fail threshold reached).
                 let down = ping_cycle(&pcs, &ips, &mut ping_states).await;
                 let online: Vec<String> = pcs
@@ -531,18 +534,23 @@ async fn main() {
                     snapshot.len(),
                     down.join(",")
                 );
-                let targets = discover_targets(&api).await;
-                let tracked: std::collections::HashSet<String> = snapshot.keys().cloned().collect();
-                let mut store = snapshot;
-                let changed = manage_switches(&api, &mut store, &online, &targets, now_secs()).await;
-                if !changed.is_empty() {
-                    let mut d = mon_deferred.write().await;
-                    *d = store;
-                    save_switch_state(&sp, &d);
-                    info!("monitor: applied switches/verify/rollback for {}", changed.join(", "));
+                // In rapid mode act only on events: switches fire when a PC is
+                // confirmed down; plain rapid ticks skip the heavy work.
+                if !down.is_empty() || !rapid {
+                    let buffer = st_mon.read().await.cleanup_buffer_minutes;
+                    let targets = discover_targets(&api).await;
+                    let tracked: std::collections::HashSet<String> = snapshot.keys().cloned().collect();
+                    let mut store = snapshot;
+                    let changed = manage_switches(&api, &mut store, &online, &targets, now_secs(), buffer).await;
+                    if !changed.is_empty() {
+                        let mut d = mon_deferred.write().await;
+                        *d = store;
+                        save_switch_state(&sp, &d);
+                        info!("monitor: applied switches/verify/rollback for {}", changed.join(", "));
+                    }
+                    // Stop tracking PCs that are no longer managed.
+                    ping_states.retain(|k, _| tracked.contains(k));
                 }
-                // Stop tracking PCs that are no longer managed.
-                ping_states.retain(|k, _| tracked.contains(k));
             }
             // Adaptive cadence: rapid while any PC is in rapid mode, else normal.
             let delay = next_delay_ms(&ping_states);
@@ -715,7 +723,7 @@ async fn health(State(ws): State<WebState>) -> impl IntoResponse {
         "status": "ok",
         "source_zvol": c.source_zvol,
         "interval_minutes": c.interval_minutes,
-        "pcs": c.pcs.len()
+        "pcs": c.managed_pcs.len()
     }))
 }
 
