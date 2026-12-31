@@ -1,6 +1,10 @@
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
+/// iSCSI logical block size clonesvc provisions on extents (4Kn sectors):
+/// TrueNAS defaults new extents to 512, the game disks expect 4096.
+const LB_SIZE: i64 = 4096;
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct SystemInfo {
     pub hostname: String,
@@ -531,7 +535,7 @@ impl TrueNasApi for ReqwestTrueNas {
     }
 
     async fn extent_create(&self, name: &str, disk: &str) -> Result<Extent, String> {
-        let body = serde_json::json!({ "name": name, "type": "DISK", "disk": disk });
+        let body = serde_json::json!({ "name": name, "type": "DISK", "disk": disk, "logical_block_size": LB_SIZE });
         let res = match self.post_json("/iscsi/extent", &body).await {
             Ok(r) => r,
             // idempotent: extent with this name already exists (partial prior run) — reuse it.
@@ -768,7 +772,7 @@ impl TrueNasApi for ReqwestTrueNas {
     }
 
     async fn extent_update_disk(&self, extent_id: i64, disk: &str) -> Result<(), String> {
-        let body = serde_json::json!({ "disk": disk });
+        let body = serde_json::json!({ "disk": disk, "logical_block_size": LB_SIZE });
         self.put_json(&format!("/iscsi/extent/id/{extent_id}"), &body).await?;
         Ok(())
     }
@@ -993,7 +997,10 @@ impl TrueNasApi for WsTrueNas {
 
     async fn extent_create(&self, name: &str, disk: &str) -> Result<Extent, String> {
         let res = self
-            .call("iscsi.extent.create", serde_json::json!([{ "name": name, "type": "DISK", "disk": disk }]))
+            .call(
+                "iscsi.extent.create",
+                serde_json::json!([{ "name": name, "type": "DISK", "disk": disk, "logical_block_size": LB_SIZE }]),
+            )
             .await;
         match res {
             Ok(v) => Ok(Extent {
@@ -1170,7 +1177,11 @@ impl TrueNasApi for WsTrueNas {
 
     async fn extent_update_disk(&self, extent_id: i64, disk: &str) -> Result<(), String> {
         // two positional args: the extent id and the update object.
-        self.call("iscsi.extent.update", serde_json::json!([extent_id, { "disk": disk }])).await?;
+        self.call(
+            "iscsi.extent.update",
+            serde_json::json!([extent_id, { "disk": disk, "logical_block_size": LB_SIZE }]),
+        )
+        .await?;
         Ok(())
     }
 }
