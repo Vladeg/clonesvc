@@ -72,6 +72,14 @@ fn state_path() -> PathBuf {
         .unwrap_or_else(|_| "/app/data/state.json".into())
 }
 
+/// Request file the updater sidecar watches (shared volume): a manual update
+/// request from the web UI. The sidecar pulls and recreates the container.
+fn update_request_path() -> PathBuf {
+    std::env::var("UPDATE_REQUEST_PATH")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| "/app/data/update_request.json".into())
+}
+
 fn read_version(path: &Path) -> u64 {
     std::fs::read_to_string(path)
         .ok()
@@ -539,6 +547,8 @@ async fn main() {
         .route("/api/status", get(get_status))
         .route("/api/history", get(get_history))
         .route("/api/create", post(post_create))
+        .route("/api/updates/check", get(updates_check))
+        .route("/api/updates/apply", post(updates_apply))
         .with_state(web);
 
     let addr = SocketAddr::from(([0, 0, 0, 0], port));
@@ -562,8 +572,11 @@ async fn dashboard() -> Html<&'static str> {
 <label>Интервал (минуты)<input name="interval_minutes" type="number" min="1"></label>
 <label>Источник (ZVOL)<input name="source_zvol"></label>
 <label><input name="cleanup_enabled" type="checkbox"> Очистка старых версий</label>
+<label><input name="auto_update" type="checkbox"> Автообновление</label>
 <div><button type="submit">Сохранить</button> <span id="save-msg"></span></div>
 </form>
+<h2>Обновление сервиса</h2>
+<div><button type="button" id="check-upd">Проверить обновления</button> <span id="upd-msg"></span></div>
 <h2>Ручное создание</h2>
 <form id="create">
 <fieldset><legend>Отметить нужные ПК для создания/пересоздания</legend><div id="pc-list">загрузка…</div></fieldset>
@@ -628,6 +641,7 @@ async function loadCfg(){
   document.querySelector('[name=interval_minutes]').value=c.interval_minutes;
   document.querySelector('[name=source_zvol]').value=c.source_zvol;
   document.querySelector('[name=cleanup_enabled]').checked=!!c.cleanup_enabled;
+  document.querySelector('[name=auto_update]').checked=!!c.auto_update;
   managedSet=new Set((c.managed_pcs||[]).map(s=>s.toLowerCase()));
   const s=await (await fetch('/api/status')).json();
   renderPcList(s.available_pcs||[]);
@@ -636,7 +650,7 @@ document.getElementById('cfg').addEventListener('submit',async ev=>{
   ev.preventDefault();
   const f=ev.target;
   const body={ interval_minutes:+f.interval_minutes.value, source_zvol:f.source_zvol.value,
-    cleanup_enabled:f.cleanup_enabled.checked };
+    cleanup_enabled:f.cleanup_enabled.checked, auto_update:f.auto_update.checked };
   const r=await fetch('/api/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
   document.getElementById('save-msg').textContent=r.ok?'сохранено':'ошибка';
 });
@@ -647,6 +661,23 @@ document.getElementById('create').addEventListener('submit',async ev=>{
   document.getElementById('create-msg').textContent=r.ok?'выполняется…':'ошибка';
   if(r.ok){ managedSet=new Set(checked.map(s=>s.toLowerCase())); }
 });
+async function checkUpdates(){
+  const msg=document.getElementById('upd-msg'); msg.textContent='проверка…';
+  let r; try{ r=await (await fetch('/api/updates/check')).json(); }catch(e){ msg.textContent='ошибка проверки'; return; }
+  if(r.error){ msg.textContent='ошибка: '+r.error; return; }
+  msg.textContent=`текущая версия ${r.current}, последняя ${r.latest}`;
+  if(!r.available){ msg.textContent+=' — обновлений нет'; return; }
+  if(!confirm(`Доступно обновление: ${r.current} → ${r.latest}. Обновиться?`)){ msg.textContent='отменено'; return; }
+  msg.textContent='обновление…';
+  await fetch('/api/updates/apply',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({tag:r.latest})});
+  for(let i=0;i<40;i++){
+    await new Promise(res=>setTimeout(res,3000));
+    try{ const h=await (await fetch('/health')).json();
+      if(h.version!==r.current){ msg.textContent='обновлено до '+h.version; loadVersion(); refresh(); return; } }catch(e){}
+  }
+  msg.textContent='обновление не подтвердилось';
+}
+document.getElementById('check-upd').addEventListener('click',checkUpdates);
 loadVersion(); loadCfg(); refresh(); setInterval(refresh,5000);
 </script>
 </body></html>"#)
@@ -688,6 +719,9 @@ async fn post_config(
     if let Some(v) = body.get("cleanup_enabled").and_then(|x| x.as_bool()) {
         cur.cleanup_enabled = v;
     }
+    if let Some(v) = body.get("auto_update").and_then(|x| x.as_bool()) {
+        cur.auto_update = v;
+    }
     if let Some(v) = body.get("managed_pcs").and_then(|x| x.as_array()) {
         cur.managed_pcs = v
             .iter()
@@ -700,6 +734,89 @@ async fn post_config(
     }
     if let Err(e) = cur.save(&ws.config_path) {
         tracing::warn!("config save failed: {e}");
+        return axum::http::StatusCode::INTERNAL_SERVER_ERROR;
+    }
+    axum::http::StatusCode::OK
+}
+
+const GHCR_REPO: &str = "vladeg/clonesvc";
+
+/// Pick the highest plain semver tag from GHCR tag names ("latest" and
+/// non-version tags are ignored).
+fn pick_latest_version(tags: &[String]) -> Option<String> {
+    let mut best: Option<(u64, u64, u64, String)> = None;
+    for t in tags {
+        if t.chars().any(|c| !(c.is_ascii_digit() || c == '.')) {
+            continue;
+        }
+        let parts: Vec<u64> = match t.split('.').map(|p| p.parse::<u64>()).collect::<Result<Vec<u64>, _>>() {
+            Ok(p) => p,
+            Err(_) => continue,
+        };
+        if parts.len() != 3 {
+            continue;
+        }
+        let key = (parts[0], parts[1], parts[2]);
+        if best.as_ref().map(|k| key > (k.0, k.1, k.2)).unwrap_or(true) {
+            best = Some((key.0, key.1, key.2, t.clone()));
+        }
+    }
+    best.map(|b| b.3)
+}
+
+/// Latest version tag published on GHCR (token + tags/list, unauthenticated
+/// pull scope is enough for a public package).
+async fn ghcr_latest_tag() -> Result<String, String> {
+    let client = reqwest::Client::new();
+    let tok: serde_json::Value = client
+        .get(format!("https://ghcr.io/token?scope=repository:{GHCR_REPO}:pull"))
+        .send()
+        .await
+        .map_err(|e| e.to_string())?
+        .json()
+        .await
+        .map_err(|e| e.to_string())?;
+    let token = tok["token"].as_str().ok_or_else(|| "ghcr: no token".to_string())?;
+    let body: serde_json::Value = client
+        .get(format!("https://ghcr.io/v2/{GHCR_REPO}/tags/list"))
+        .bearer_auth(token)
+        .send()
+        .await
+        .map_err(|e| e.to_string())?
+        .json()
+        .await
+        .map_err(|e| e.to_string())?;
+    let tags: Vec<String> = body["tags"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect())
+        .unwrap_or_default();
+    pick_latest_version(&tags).ok_or_else(|| "ghcr: no version tags".to_string())
+}
+
+/// GET /api/updates/check: running version vs the latest published version.
+async fn updates_check() -> Json<serde_json::Value> {
+    let cur = env!("CARGO_PKG_VERSION").to_string();
+    match ghcr_latest_tag().await {
+        Ok(latest) => Json(serde_json::json!({
+            "current": cur,
+            "latest": latest,
+            "available": latest != cur,
+        })),
+        Err(e) => Json(serde_json::json!({
+            "current": cur,
+            "latest": null,
+            "available": false,
+            "error": e,
+        })),
+    }
+}
+
+/// POST /api/updates/apply: ask the updater sidecar to pull and recreate the
+/// container now by writing the request file it watches.
+async fn updates_apply(Json(body): Json<serde_json::Value>) -> axum::http::StatusCode {
+    let tag = body.get("tag").and_then(|x| x.as_str()).unwrap_or("").to_string();
+    if let Err(e) = std::fs::write(update_request_path(), serde_json::json!({ "tag": tag }).to_string()) {
+        tracing::warn!("update request write failed: {e}");
         return axum::http::StatusCode::INTERNAL_SERVER_ERROR;
     }
     axum::http::StatusCode::OK
@@ -740,4 +857,19 @@ async fn get_status(State(ws): State<WebState>) -> Json<serde_json::Value> {
 async fn get_history() -> Json<serde_json::Value> {
     let events = clonesvc::history::load_and_prune(&clonesvc::history::history_path(), 30, 500);
     Json(serde_json::json!({ "events": events }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn picks_highest_semver_tag() {
+        let tags: Vec<String> = ["latest", "0.9.0", "0.14.0", "0.13.3", "main-1"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(pick_latest_version(&tags).as_deref(), Some("0.14.0"));
+        assert_eq!(pick_latest_version(&["latest".to_string()]).as_deref(), None);
+    }
 }

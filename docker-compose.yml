@@ -24,6 +24,7 @@ services:
       - /var/run/docker.sock:/var/run/docker.sock
       - ./docker-compose.yml:/compose/docker-compose.yml:ro
       - ./.env:/compose/.env:ro
+      - clonesvc-data:/data
     restart: unless-stopped
 
 volumes:
