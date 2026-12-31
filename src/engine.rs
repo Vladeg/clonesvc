@@ -396,7 +396,11 @@ pub async fn discover_pcs(api: &dyn TrueNasApi) -> Vec<String> {
     let mut pcs = Vec::new();
     for g in groups {
         if !g.comment.trim().is_empty() {
-            pcs.push(g.comment.trim().to_string());
+            let c = g.comment.trim().to_string();
+            // purely numeric comments are registry ids, not PC names
+            if !c.chars().all(|ch| ch.is_ascii_digit()) {
+                pcs.push(c);
+            }
         } else {
             for i in &g.initiators {
                 pcs.push(i.clone());
@@ -822,6 +826,18 @@ mod tests {
         let deleted = cleanup_unused_clones(&m, "Games/cln-", "9", 30, &managed).await.unwrap();
         // older than the buffer -> deleted.
         assert_eq!(deleted, vec!["Games/cln-pc1-1".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn discover_pcs_skips_numeric_comments() {
+        let m = MockTrueNas::default();
+        *m.initiators.lock().unwrap() = vec![
+            IscsiInitiator { id: 1, initiators: vec![], comment: "1".to_string() },
+            IscsiInitiator { id: 2, initiators: vec!["iqn.2005-01.x:b2x1".to_string()], comment: "b2x1".to_string() },
+            IscsiInitiator { id: 3, initiators: vec!["iqn.2005-01.x:b2x2".to_string()], comment: "".to_string() },
+        ];
+        let pcs = discover_pcs(&m).await;
+        assert_eq!(pcs, vec!["b2x1".to_string(), "iqn.2005-01.x:b2x2".to_string()]);
     }
 
     #[tokio::test]
