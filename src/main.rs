@@ -975,15 +975,9 @@ async fn post_create(
         .unwrap_or_default();
     {
         let mut cur = ws.config.write().await;
-        // an empty managed_pcs means "all": keep it empty so every PC stays
-        // maintained; a restricted list grows by the checked ones.
-        if !cur.managed_pcs.is_empty() {
-            for p in &pcs {
-                if !cur.managed_pcs.iter().any(|m| m.eq_ignore_ascii_case(p)) {
-                    cur.managed_pcs.push(p.clone());
-                }
-            }
-        }
+        // the checked set becomes the managed list: scheduled cycles recreate
+        // exactly these PCs; an empty list means all.
+        cur.managed_pcs = pcs;
         if let Err(e) = cur.save(&ws.config_path) {
             tracing::warn!("config save failed: {e}");
         }
