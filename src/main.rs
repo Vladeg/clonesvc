@@ -591,16 +591,18 @@ async fn dashboard() -> Html<&'static str> {
 <div><button type="button" id="check-upd">Проверить обновления</button> <span id="upd-msg"></span></div>
 <h2>Ручное создание</h2>
 <form id="create">
-<fieldset><legend>Отметить нужные ПК для создания/пересоздания</legend><div id="pc-list">загрузка…</div></fieldset>
+<fieldset><legend>Отметить нужные ПК для создания/пересоздания</legend><div><label><input type="checkbox" id="all-pcs"> Все</label></div><div id="pc-list">загрузка…</div></fieldset>
 <div><button type="submit">Выполнить</button> <span id="create-msg"></span></div>
 </form>
 <script>
 let managedSet=new Set();
 let lastAvail='';
 function sortNames(arr){ return arr.slice().sort((a,b)=>a.localeCompare(b, undefined, { numeric: true })); }
+let skew=0;
+function nowServer(){ return Math.floor(Date.now()/1000)+skew; }
 function fmtAgo(ts){
   if(!ts) return '—';
-  const d=Math.floor(Date.now()/1000)-ts;
+  const d=nowServer()-ts;
   if(d<0) return '—';
   if(d<60) return d+' с назад';
   if(d<3600) return Math.floor(d/60)+' мин назад';
@@ -609,7 +611,7 @@ function fmtAgo(ts){
 }
 function fmtUntil(ts){
   if(!ts) return '—';
-  const d=ts-Math.floor(Date.now()/1000);
+  const d=ts-nowServer();
   if(d<=0) return 'скоро';
   if(d<60) return d+' с';
   if(d<3600) return Math.floor(d/60)+' мин';
@@ -630,6 +632,7 @@ function renderPcList(available){
 async function refresh(){
   try{
     const r=await fetch('/api/status'); const s=await r.json();
+    if(s.server_now){ skew=s.server_now-Math.floor(Date.now()/1000); }
     let html='';
     if(s.last_cycle) html+=`Последний цикл: <b>${s.last_cycle.snapshot}</b>, ПК: ${s.last_cycle.cloned_pcs}, время: ${new Date(s.last_cycle.at*1000).toLocaleString()}`;
     else html+='Цикл ещё не выполнялся';
@@ -665,6 +668,9 @@ document.getElementById('cfg').addEventListener('submit',async ev=>{
     cleanup_enabled:f.cleanup_enabled.checked, auto_update:f.auto_update.checked };
   const r=await fetch('/api/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
   document.getElementById('save-msg').textContent=r.ok?'сохранено':'ошибка';
+});
+document.getElementById('all-pcs').addEventListener('change',ev=>{
+  document.querySelectorAll('#pc-list input').forEach(cb=>{ cb.checked=ev.target.checked; });
 });
 document.getElementById('create').addEventListener('submit',async ev=>{
   ev.preventDefault();
@@ -861,6 +867,9 @@ async fn get_status(State(ws): State<WebState>) -> Json<serde_json::Value> {
     let s = ws.status.read().await;
     let mut val = serde_json::to_value(&*s).unwrap_or_default();
     val["memory_kb"] = serde_json::json!(read_rss_kb());
+    // server clock epoch: the dashboard corrects its countdown for the
+    // server-vs-browser clock offset with it.
+    val["server_now"] = serde_json::json!(now_secs());
     Json(val)
 }
 
