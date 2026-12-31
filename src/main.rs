@@ -168,7 +168,17 @@ async fn main() {
                     available.push(t.name.clone());
                 }
             }
+            // master target names: their initiator groups carry the same name,
+            // so drop those initiators from the manual-create list as well.
+            let master_names: Vec<String> = all_targets
+                .iter()
+                .filter(|t| t.extent_disk.trim_start_matches("zvol/").eq_ignore_ascii_case(&source))
+                .map(|t| t.name.clone())
+                .collect();
             for p in &raw_pcs {
+                if master_names.iter().any(|m| m.eq_ignore_ascii_case(p)) {
+                    continue;
+                }
                 if seen.insert(p.to_lowercase()) {
                     available.push(p.clone());
                 }
