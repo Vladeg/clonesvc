@@ -51,6 +51,11 @@ struct PcStatus {
     created_at: Option<u64>,
     /// Leaf of the rollback point (previous clone), when one exists.
     rollback: Option<String>,
+    /// ClubFoundry-style state chip: in_sync | waiting | verifying | error |
+    /// offline | unmanaged.
+    state: String,
+    /// Latest available clone version, for the "→ vN" hint and in_sync check.
+    latest: Option<String>,
 }
 
 type StatusState = Arc<RwLock<RunStatus>>;
@@ -123,20 +128,44 @@ fn read_rss_kb() -> u64 {
 /// currently sees (extent leaf), its creation time, and its rollback point.
 /// Re-run after a cycle and after monitor switches so the table never lags the
 /// real extents by a full schedule interval.
-async fn build_pc_rows(api: &WsTrueNas, source: &str, deferred: &DeferredState) -> Vec<PcStatus> {
+async fn build_pc_rows(
+    api: &WsTrueNas,
+    source: &str,
+    deferred: &DeferredState,
+    online: &std::collections::HashSet<String>,
+    managed: &[String],
+) -> Vec<PcStatus> {
     let all = discover_targets(api).await;
-    // Snapshot the rollback map under a brief read lock, then release it before
-    // the network calls so a held write lock elsewhere cannot deadlock us.
-    let rollback: std::collections::HashMap<String, String> = {
+    // Latest available clone version (max over cln-*), for the in_sync/waiting
+    // distinction and the "→ vN" hint.
+    let clones = api.dataset_list("Games/cln-").await;
+    let mut latest_v: Option<u64> = None;
+    for c in &clones {
+        if let Some(v) = c.rsplit('-').next().and_then(|s| s.parse::<u64>().ok()) {
+            if latest_v.map_or(true, |m| v > m) {
+                latest_v = Some(v);
+            }
+        }
+    }
+    let latest = latest_v.map(|v| v.to_string());
+    // Snapshot rollback + switch states under a brief read lock, then release
+    // before the network calls so a held write lock elsewhere cannot deadlock.
+    let (rollback, swmap): (
+        std::collections::HashMap<String, String>,
+        std::collections::HashMap<String, PcSwitchState>,
+    ) = {
         let d = deferred.read().await;
-        d.iter()
-            .filter_map(|(pc, st)| {
-                st.prev_extent_path
-                    .as_ref()
-                    .map(|p| (pc.clone(), p.rsplit('/').next().unwrap_or("").to_string()))
-            })
-            .collect()
+        let mut rb = std::collections::HashMap::new();
+        let mut sw = std::collections::HashMap::new();
+        for (k, s) in d.iter() {
+            if let Some(p) = s.prev_extent_path.as_ref() {
+                rb.insert(k.clone(), p.rsplit('/').next().unwrap_or("").to_string());
+            }
+            sw.insert(k.clone(), s.clone());
+        }
+        (rb, sw)
     };
+    let now = now_secs();
     let mut out = Vec::new();
     for t in all
         .iter()
@@ -144,12 +173,37 @@ async fn build_pc_rows(api: &WsTrueNas, source: &str, deferred: &DeferredState) 
     {
         let ds = t.extent_disk.trim_start_matches("zvol/").to_string();
         let leaf = ds.rsplit('/').next().unwrap_or("").to_string();
+        let cur_ver: Option<u64> = leaf.rsplit('-').next().and_then(|s| s.parse::<u64>().ok());
         let created = api.dataset_created_at(&ds).await;
+        let is_online = online.iter().any(|o| o.eq_ignore_ascii_case(&t.name));
+        let is_managed = managed.is_empty() || managed.iter().any(|m| m.eq_ignore_ascii_case(&t.name));
+        let sw = swmap
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(&t.name))
+            .map(|(_, s)| s);
+        let error = sw.map(|s| s.breaker_open_until > now).unwrap_or(false);
+        // ClubFoundry-style state: unmanaged > offline > error > verifying >
+        // waiting (older clone, newer exists) > in_sync.
+        let state = if !is_managed {
+            "unmanaged"
+        } else if !is_online {
+            "offline"
+        } else if error {
+            "error"
+        } else if sw.map(|s| s.status == "switched").unwrap_or(false) {
+            "verifying"
+        } else if cur_ver.map_or(false, |cv| latest_v.map_or(false, |lv| cv < lv)) {
+            "waiting"
+        } else {
+            "in_sync"
+        };
         out.push(PcStatus {
             name: t.name.clone(),
             version: Some(leaf),
             created_at: created,
             rollback: rollback.get(&t.name).cloned(),
+            state: state.to_string(),
+            latest: latest.clone(),
         });
     }
     out
@@ -234,6 +288,9 @@ async fn main() {
                         } else {
                             None
                         },
+                        // demo mix so the status chips are visible
+                        state: if ver < 9 { "waiting".to_string() } else { "in_sync".to_string() },
+                        latest: Some("9".to_string()),
                     });
                     available.push(name.to_string());
                 }
@@ -302,28 +359,16 @@ async fn main() {
             }
             available.sort();
             {
-                // PC×LUN table from the current targets: the live clone per PC,
-                // its creation time, shown even when a cycle is gated. Query the
-                // clone ZVOL's creation time for the dashboard.
-                let mut pcs_vec = Vec::new();
-                let dprev = st_deferred.read().await;
-                for t in all_targets.iter().filter(|t| {
-                    let disk = t.extent_disk.trim_start_matches("zvol/");
-                    !disk.eq_ignore_ascii_case(&source)
-                }) {
-                    let ds = t.extent_disk.trim_start_matches("zvol/").to_string();
-                    let leaf = ds.rsplit('/').next().unwrap_or("").to_string();
-                    let created = api.dataset_created_at(&ds).await;
-                    pcs_vec.push(PcStatus {
-                        name: t.name.clone(),
-                        version: Some(leaf),
-                        created_at: created,
-                        rollback: dprev
-                            .get(&t.name)
-                            .and_then(|s| s.prev_extent_path.as_ref())
-                            .map(|p| p.rsplit('/').next().unwrap_or("").to_string()),
-                    });
-                }
+                // PC×LUN table from the live targets with ClubFoundry-style
+                // status chips. Online proxy here: active iSCSI sessions.
+                let online_set: std::collections::HashSet<String> = api
+                    .iscsi_session_ips()
+                    .await
+                    .into_iter()
+                    .map(|(n, _)| n.to_lowercase())
+                    .collect();
+                let pcs_vec =
+                    build_pc_rows(&api, &source, &st_deferred, &online_set, &managed).await;
                 let mut s = st_status.write().await;
                 s.available_pcs = available;
                 s.pcs = pcs_vec;
@@ -638,7 +683,10 @@ async fn main() {
                     // publish runtime status for /api/status: re-read the LIVE
                     // extents after the cycle so the table reflects the clones PCs
                     // just switched to, not the pre-cycle snapshot.
-                    let pcs_vec = build_pc_rows(&api, &source, &st_deferred).await;
+                    let online_set: std::collections::HashSet<String> =
+                        online.iter().map(|o| o.to_lowercase()).collect();
+                    let pcs_vec =
+                        build_pc_rows(&api, &source, &st_deferred, &online_set, &managed).await;
                     {
                         let mut s = st_status.write().await;
                         s.last_cycle = Some(CycleInfo {
@@ -753,8 +801,14 @@ async fn main() {
                         // new extents immediately instead of lagging a cycle.
                         // Build rows first (no status lock), then publish under a
                         // brief write lock.
-                        let source = st_mon.read().await.source_zvol.clone();
-                        let rows = build_pc_rows(&api, &source, &mon_deferred).await;
+                        let (source, managed) = {
+                            let c = st_mon.read().await;
+                            (c.source_zvol.clone(), c.managed_pcs.clone())
+                        };
+                        let online_set: std::collections::HashSet<String> =
+                            online.iter().map(|o| o.to_lowercase()).collect();
+                        let rows =
+                            build_pc_rows(&api, &source, &mon_deferred, &online_set, &managed).await;
                         let mut s = st_status_mon.write().await;
                         s.pcs = rows;
                     }
@@ -810,8 +864,8 @@ async fn dashboard() -> Html<&'static str> {
 <link rel="stylesheet" href="https://rsms.me/inter/inter.css">
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&display=swap">
 <style>
-:root{--bg:#F4F6F8;--card:#FFF;--card2:#F7F9FB;--text:#16202B;--muted:#5C6B7A;--border:#DCE2E8;--accent:#0E7C66;--accent-text:#FFF;--ok:#178A5B;--warn:#B7791F;--err:#C0392B;--shadow:0 1px 2px rgba(16,24,32,.06),0 4px 12px rgba(16,24,32,.05);--font:'Inter',-apple-system,BlinkMacSystemFont,system-ui,sans-serif;--mono:'JetBrains Mono',ui-monospace,SFMono-Regular,Menlo,monospace;--radius:10px}
-[data-theme=dark]{--bg:#0E1216;--card:#161C23;--card2:#1B232C;--text:#E7ECF2;--muted:#93A0AE;--border:#2A343F;--accent:#2DD4BF;--accent-text:#06241F;--ok:#34D399;--warn:#FBBF24;--err:#F87171;--shadow:0 1px 2px rgba(0,0,0,.3),0 6px 16px rgba(0,0,0,.25)}
+:root{--bg:#F4F6F8;--card:#FFF;--card2:#F7F9FB;--text:#16202B;--muted:#5C6B7A;--border:#DCE2E8;--accent:#0E7C66;--accent-text:#FFF;--ok:#178A5B;--warn:#B7791F;--err:#C0392B;--shadow:0 1px 2px rgba(16,24,32,.06),0 4px 12px rgba(16,24,32,.05);--font:'Inter',-apple-system,BlinkMacSystemFont,system-ui,sans-serif;--mono:'JetBrains Mono',ui-monospace,SFMono-Regular,Menlo,monospace;--radius:10px;--status-healthy:#15803d;--status-attention:#b45309;--status-warning:#c2410c;--status-error:#b91c1c;--status-neutral:#6b7280}
+[data-theme=dark]{--bg:#0E1216;--card:#161C23;--card2:#1B232C;--text:#E7ECF2;--muted:#93A0AE;--border:#2A343F;--accent:#2DD4BF;--accent-text:#06241F;--ok:#34D399;--warn:#FBBF24;--err:#F87171;--shadow:0 1px 2px rgba(0,0,0,.3),0 6px 16px rgba(0,0,0,.25);--status-healthy:#16a34a;--status-attention:#ca8a04;--status-warning:#ea580c;--status-error:#dc2626;--status-neutral:#71717a}
 *{box-sizing:border-box;margin:0;padding:0}
 body{font-family:var(--font);background:var(--bg);color:var(--text);line-height:1.55;-webkit-font-smoothing:antialiased}
 header{position:sticky;top:0;z-index:10;display:flex;align-items:center;justify-content:space-between;padding:12px 20px;background:color-mix(in srgb,var(--bg) 88%,transparent);backdrop-filter:saturate(140%) blur(8px);border-bottom:1px solid var(--border)}
@@ -840,6 +894,12 @@ td{padding:9px 10px;border-bottom:1px solid var(--border);font-variant-numeric:t
 .cb{width:34px;text-align:center}
 input[type=checkbox]{width:15px;height:15px;accent-color:var(--accent);cursor:pointer}
 tr.selected{background:color-mix(in srgb,var(--accent) 9%,transparent)}
+.chip{display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--text)}
+.dot{width:8px;height:8px;border-radius:50%;flex:none}
+.dot.healthy{background:var(--status-healthy)}
+.dot.attention{background:var(--status-attention)}
+.dot.error{background:var(--status-error)}
+.dot.neutral{background:var(--status-neutral)}
 .toolbar{display:flex;align-items:center;gap:10px;margin-bottom:12px;flex-wrap:wrap}
 .btn{display:inline-flex;align-items:center;gap:6px;padding:7px 14px;border-radius:8px;border:1px solid var(--border);background:var(--card2);color:var(--text);font-size:13px;font-weight:500;cursor:pointer;transition:background .12s,border-color .12s}
 .btn:hover{border-color:var(--accent)}
@@ -899,7 +959,7 @@ details .body{padding:16px 18px}
 <button class="btn btn-primary" type="button" id="exec">Обновить выбранные</button>
 <span class="msg" id="create-msg"></span>
 </div>
-<table><thead><tr><th class="cb"><input type="checkbox" id="head-cb" aria-label="Выбрать все строки"></th><th>ПК</th><th>Клон</th><th>Создан</th><th>До обновления</th><th></th></tr></thead><tbody id="pcs-body"></tbody></table>
+<table><thead><tr><th class="cb"><input type="checkbox" id="head-cb" aria-label="Выбрать все строки"></th><th>ПК</th><th>Клон</th><th>Создан</th><th>Статус</th><th></th></tr></thead><tbody id="pcs-body"></tbody></table>
 </section>
 <details class="card" id="history"><summary>История событий</summary><div class="body" id="history-body">—</div></details>
 <details class="card" id="tasks"><summary>Очередь задач</summary><div class="body" id="tasks-body">—</div></details>
@@ -920,16 +980,26 @@ function syncHead(){
  const all=cbs.length>0&&cbs.every(c=>c.checked);
  const head=$('#head-cb');head.checked=all;head.indeterminate=!all&&cbs.some(c=>c.checked);
 }
+function chip(p,now){
+  const st=p.state;
+  if(st==='unmanaged')return{c:'neutral',t:'Не управляется'};
+  if(st==='offline')return{c:'neutral',t:'Оффлайн'};
+  if(st==='error')return{c:'error',t:'Ошибка'};
+  if(st==='verifying')return{c:'attention',t:'Проверка…'};
+  if(st==='waiting')return{c:'attention',t:'Ожидает перезагрузки'+(p.latest?' → v'+p.latest:'')};
+  const next=p.created_at?p.created_at+interval*60:null;
+  const cd=countdown(next,now);
+  return{c:'healthy',t:'В синхронизации'+(cd.t&&cd.t!=='—'?' · следующее через '+cd.t:'')};
+}
 function renderTable(pcs,now){
  const tb=$('#pcs-body');tb.innerHTML='';
  pcs.forEach(p=>{
-  const next=p.created_at?p.created_at+interval*60:null;
-  const pc=countdown(next,now);
+  const ch=chip(p,now);
   const tr=document.createElement('tr');
   if(isSel(p.name))tr.className='selected';
   tr.innerHTML='<td class="cb"><input type="checkbox" data-pc="'+p.name+'" '+(isSel(p.name)?'checked':'')+' aria-label="Выбрать '+p.name+'"></td>'
    +'<td>'+p.name+'</td><td class="mono">'+(p.version||'—')+'</td><td>'+fmtAgo(p.created_at,now)+'</td>'
-   +'<td><span class="count '+pc.c+'" style="font-size:13px">'+pc.t+'</span></td>'
+   +'<td><span class="chip"><span class="dot '+ch.c+'"></span>'+ch.t+'</span></td>'
    +'<td>'+(p.rollback?'<button class="btn" data-rb="'+p.name+'">Откат</button>':'')+'</td>';
   tb.appendChild(tr);
  });
