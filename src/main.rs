@@ -125,7 +125,18 @@ fn read_rss_kb() -> u64 {
 /// real extents by a full schedule interval.
 async fn build_pc_rows(api: &WsTrueNas, source: &str, deferred: &DeferredState) -> Vec<PcStatus> {
     let all = discover_targets(api).await;
-    let d = deferred.read().await;
+    // Snapshot the rollback map under a brief read lock, then release it before
+    // the network calls so a held write lock elsewhere cannot deadlock us.
+    let rollback: std::collections::HashMap<String, String> = {
+        let d = deferred.read().await;
+        d.iter()
+            .filter_map(|(pc, st)| {
+                st.prev_extent_path
+                    .as_ref()
+                    .map(|p| (pc.clone(), p.rsplit('/').next().unwrap_or("").to_string()))
+            })
+            .collect()
+    };
     let mut out = Vec::new();
     for t in all
         .iter()
@@ -138,10 +149,7 @@ async fn build_pc_rows(api: &WsTrueNas, source: &str, deferred: &DeferredState) 
             name: t.name.clone(),
             version: Some(leaf),
             created_at: created,
-            rollback: d
-                .get(&t.name)
-                .and_then(|s| s.prev_extent_path.as_ref())
-                .map(|p| p.rsplit('/').next().unwrap_or("").to_string()),
+            rollback: rollback.get(&t.name).cloned(),
         });
     }
     out
@@ -622,6 +630,7 @@ async fn main() {
                         );
                     }
                     save_switch_state(&switch_state_path(), &d);
+                    drop(d);
                     pc_states.clear();
                     for t in &targets {
                         pc_states.push(PcState { name: t.name.clone(), current_version: Some(snap_name.clone()) });
@@ -739,11 +748,15 @@ async fn main() {
                         *d = store;
                         save_switch_state(&sp, &d);
                         info!("monitor: applied switches/verify/rollback for {}", changed.join(", "));
+                        drop(d);
                         // refresh the table so switched/verified PCs show their
                         // new extents immediately instead of lagging a cycle.
+                        // Build rows first (no status lock), then publish under a
+                        // brief write lock.
                         let source = st_mon.read().await.source_zvol.clone();
+                        let rows = build_pc_rows(&api, &source, &mon_deferred).await;
                         let mut s = st_status_mon.write().await;
-                        s.pcs = build_pc_rows(&api, &source, &mon_deferred).await;
+                        s.pcs = rows;
                     }
                     // Stop tracking PCs that are no longer managed.
                     ping_states.retain(|k, _| tracked.contains(k));
