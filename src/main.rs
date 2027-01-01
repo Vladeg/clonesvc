@@ -119,6 +119,34 @@ fn read_rss_kb() -> u64 {
         .unwrap_or(0)
 }
 
+/// Rebuild per-PC status rows from the LIVE TrueNAS targets: the clone each PC
+/// currently sees (extent leaf), its creation time, and its rollback point.
+/// Re-run after a cycle and after monitor switches so the table never lags the
+/// real extents by a full schedule interval.
+async fn build_pc_rows(api: &WsTrueNas, source: &str, deferred: &DeferredState) -> Vec<PcStatus> {
+    let all = discover_targets(api).await;
+    let d = deferred.read().await;
+    let mut out = Vec::new();
+    for t in all
+        .iter()
+        .filter(|t| !t.extent_disk.trim_start_matches("zvol/").eq_ignore_ascii_case(source))
+    {
+        let ds = t.extent_disk.trim_start_matches("zvol/").to_string();
+        let leaf = ds.rsplit('/').next().unwrap_or("").to_string();
+        let created = api.dataset_created_at(&ds).await;
+        out.push(PcStatus {
+            name: t.name.clone(),
+            version: Some(leaf),
+            created_at: created,
+            rollback: d
+                .get(&t.name)
+                .and_then(|s| s.prev_extent_path.as_ref())
+                .map(|p| p.rsplit('/').next().unwrap_or("").to_string()),
+        });
+    }
+    out
+}
+
 #[tokio::main]
 async fn main() {
     tracing_subscriber::fmt::init();
@@ -578,15 +606,6 @@ async fn main() {
                     );
                     write_version(&sp, version);
 
-                    // rollback points per PC for the status table.
-                    let prevmap: std::collections::HashMap<String, String> = updates
-                        .iter()
-                        .filter_map(|(pc, st)| {
-                            st.prev_extent_path.as_ref().map(|p| {
-                                (pc.clone(), p.rsplit('/').next().unwrap_or("").to_string())
-                            })
-                        })
-                        .collect();
                     // Stage 2: merge cycle results into the persistent store,
                     // preserving breaker/confirmed state, and record per-PC
                     // success/failure for the circuit breaker.
@@ -607,24 +626,10 @@ async fn main() {
                     for t in &targets {
                         pc_states.push(PcState { name: t.name.clone(), current_version: Some(snap_name.clone()) });
                     }
-                    // publish runtime status for /api/status: the live clone per
-                    // PC (from the extent) and its creation time. All PCs are
-                    // listed, not only the managed ones.
-                    let mut pcs_vec = Vec::new();
-                    for t in all_targets.iter().filter(|t| {
-                        let disk = t.extent_disk.trim_start_matches("zvol/");
-                        !disk.eq_ignore_ascii_case(&source)
-                    }) {
-                        let ds = t.extent_disk.trim_start_matches("zvol/").to_string();
-                        let leaf = ds.rsplit('/').next().unwrap_or("").to_string();
-                        let created = api.dataset_created_at(&ds).await;
-                        pcs_vec.push(PcStatus {
-                            name: t.name.clone(),
-                            version: Some(leaf),
-                            created_at: created,
-                            rollback: prevmap.get(&t.name).cloned(),
-                        });
-                    }
+                    // publish runtime status for /api/status: re-read the LIVE
+                    // extents after the cycle so the table reflects the clones PCs
+                    // just switched to, not the pre-cycle snapshot.
+                    let pcs_vec = build_pc_rows(&api, &source, &st_deferred).await;
                     {
                         let mut s = st_status.write().await;
                         s.last_cycle = Some(CycleInfo {
@@ -685,6 +690,7 @@ async fn main() {
     let mon_key = cfg.truenas_api_key.clone();
     let mon_deferred = deferred.clone();
     let st_mon = state.clone();
+    let st_status_mon = status.clone();
     tokio::spawn(async move {
         let api = WsTrueNas::new(&mon_host, &mon_key);
         let sp = switch_state_path();
@@ -733,6 +739,11 @@ async fn main() {
                         *d = store;
                         save_switch_state(&sp, &d);
                         info!("monitor: applied switches/verify/rollback for {}", changed.join(", "));
+                        // refresh the table so switched/verified PCs show their
+                        // new extents immediately instead of lagging a cycle.
+                        let source = st_mon.read().await.source_zvol.clone();
+                        let mut s = st_status_mon.write().await;
+                        s.pcs = build_pc_rows(&api, &source, &mon_deferred).await;
                     }
                     // Stop tracking PCs that are no longer managed.
                     ping_states.retain(|k, _| tracked.contains(k));
