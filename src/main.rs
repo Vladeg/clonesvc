@@ -829,6 +829,11 @@ input:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
 .check{display:flex;align-items:center;gap:8px;margin-bottom:8px;font-size:13px}
 .check input{width:auto}
 .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:16px}
+.hrow{display:flex;align-items:flex-end;gap:12px;flex-wrap:wrap}
+.hfield{display:flex;flex-direction:column}
+.hfield label{font-size:12px;margin-bottom:4px}
+.hfield input{width:150px}
+.hrow .check{margin-bottom:0;align-self:flex-end}
 details.card{padding:0}
 details summary{cursor:pointer;padding:16px 18px;font-weight:600;font-size:14px;list-style:none}
 details summary::-webkit-details-marker{display:none}
@@ -850,23 +855,18 @@ details .body{padding:16px 18px}
 <div class="hero-count"><span class="count-label">до обновления</span><span class="count" id="countdown">—</span></div>
 <div class="hero-meta" id="meta">загрузка…</div>
 </section>
-<div class="grid">
 <section class="card">
-<h2>Настройки</h2>
-<form id="cfg">
-<div class="field"><label for="f-interval">Интервал (минуты)</label><input id="f-interval" name="interval_minutes" type="number" min="1"></div>
-<div class="field"><label for="f-source">Источник (ZVOL)</label><input id="f-source" name="source_zvol" type="text"></div>
-<label class="check"><input name="cleanup_enabled" type="checkbox"> Очистка старых версий</label>
+<h2>Настройки и обновление</h2>
+<form id="cfg" class="hrow">
+<div class="hfield"><label for="f-interval">Интервал, мин</label><input id="f-interval" name="interval_minutes" type="number" min="1"></div>
+<div class="hfield"><label for="f-source">Источник (ZVOL)</label><input id="f-source" name="source_zvol" type="text"></div>
 <label class="check"><input name="auto_update" type="checkbox"> Автообновление</label>
-<div style="margin-top:12px"><button class="btn btn-primary" type="submit">Сохранить</button> <span class="msg" id="save-msg"></span></div>
+<button class="btn btn-primary" type="submit">Сохранить</button>
+<button class="btn" type="button" id="check-upd">Проверить обновления</button>
+<span class="msg" id="save-msg"></span>
+<span class="msg" id="upd-msg"></span>
 </form>
 </section>
-<section class="card">
-<h2>Обновление сервиса</h2>
-<button class="btn" type="button" id="check-upd">Проверить обновления</button>
-<div class="msg" id="upd-msg"></div>
-</section>
-</div>
 <section class="card">
 <h2>ПК × LUN</h2>
 <div class="toolbar">
@@ -932,7 +932,6 @@ async function loadVersion(){try{const h=await (await fetch('/health')).json();$
 async function loadCfg(){
  const c=await (await fetch('/api/config')).json();
  $('#f-interval').value=c.interval_minutes;$('#f-source').value=c.source_zvol;
- document.querySelector('[name=cleanup_enabled]').checked=!!c.cleanup_enabled;
  document.querySelector('[name=auto_update]').checked=!!c.auto_update;
 }
 $('#cfg').addEventListener('submit',async ev=>{ev.preventDefault();const f=ev.target;
