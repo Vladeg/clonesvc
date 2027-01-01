@@ -872,7 +872,7 @@ details .body{padding:16px 18px}
 <div class="toolbar">
 <button class="btn" type="button" id="sel-all">Выбрать все</button>
 <button class="btn" type="button" id="sel-none">Снять</button>
-<button class="btn btn-primary" type="button" id="exec">Выполнить</button>
+<button class="btn btn-primary" type="button" id="exec">Обновить выбранные</button>
 <span class="msg" id="create-msg"></span>
 </div>
 <table><thead><tr><th class="cb"><input type="checkbox" id="head-cb" aria-label="Выбрать все строки"></th><th>ПК</th><th>Клон</th><th>Создан</th><th>До обновления</th><th></th></tr></thead><tbody id="pcs-body"></tbody></table>
