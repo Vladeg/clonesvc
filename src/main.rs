@@ -73,6 +73,8 @@ struct WebState {
     /// relative times are computed against this so they follow the TrueNAS
     /// server clock, not the local container clock.
     server_clock: Arc<tokio::sync::Mutex<(u64, std::time::Instant)>>,
+    /// Manual selection for a one-off recreate of the chosen PCs.
+    manual: Arc<tokio::sync::Mutex<Vec<String>>>,
 }
 
 fn state_path() -> PathBuf {
@@ -136,6 +138,10 @@ async fn main() {
     let state: AppState = Arc::new(RwLock::new(cfg.clone()));
     let status: StatusState = Arc::new(RwLock::new(RunStatus::default()));
     let notify: Arc<tokio::sync::Notify> = Arc::new(tokio::sync::Notify::new());
+    // Manual selection: PCs chosen in the table for a one-off recreate. Empty =
+    // the scheduled cycle manages all PCs. Taken (cleared) by the scheduler on
+    // the iteration it serves, so it never limits the schedule.
+    let manual: Arc<tokio::sync::Mutex<Vec<String>>> = Arc::new(tokio::sync::Mutex::new(Vec::new()));
 
     // Цикл-планировщик: по интервалу — снапшот мастера, клон + iSCSI-цепочка на
     // каждый ПК, очистка старых снапшотов по использованию. Идемпотентен.
@@ -143,6 +149,7 @@ async fn main() {
     let st = state.clone();
     let st_status = status.clone();
     let st_notify = notify.clone();
+    let st_manual = manual.clone();
     let deferred: DeferredState = Arc::new(RwLock::new(load_switch_state(&switch_state_path())));
     let st_deferred = deferred.clone();
     let host = cfg.truenas_host.clone();
@@ -212,8 +219,19 @@ async fn main() {
                 }
                 continue;
             }
-            // a PC is managed when managed_pcs is empty (all) or lists it.
+            // Manual selection for this iteration (taken and cleared so it never
+            // limits the schedule): when non-empty, only those PCs are managed
+            // this cycle; otherwise the schedule manages all (managed_pcs).
+            let manual_now: Vec<String> = {
+                let mut m = st_manual.lock().await;
+                std::mem::take(&mut *m)
+            };
+            // a PC is managed when managed_pcs is empty (all) or lists it; a
+            // manual selection overrides the list for this cycle only.
             let is_managed = |name: &str| {
+                if !manual_now.is_empty() {
+                    return manual_now.iter().any(|m| m.eq_ignore_ascii_case(name));
+                }
                 managed.is_empty() || managed.iter().any(|m| m.eq_ignore_ascii_case(name))
             };
             let all_targets = discover_targets(&api).await;
@@ -442,7 +460,7 @@ async fn main() {
             } else {
                 api.snapshot_props(&source, &format!("snp-{last_ver}")).await
             };
-            let manual_wake = woken;
+            let manual_wake = woken || !manual_now.is_empty();
             woken = false;
             if clonesvc::engine::gate_skip(live_ref, snap_props, manual_wake) {
                 info!("source-change gate: skipping cycle (master unchanged or signal unavailable)");
@@ -739,6 +757,7 @@ async fn main() {
             0,
             std::time::Instant::now() - std::time::Duration::from_secs(60),
         ))),
+        manual: manual.clone(),
     };
     let app = Router::new()
         .route("/", get(dashboard))
@@ -794,6 +813,10 @@ table{width:100%;border-collapse:collapse;font-size:13px}
 th{text-align:left;font-weight:600;color:var(--muted);font-size:12px;padding:8px 10px;border-bottom:1px solid var(--border)}
 td{padding:9px 10px;border-bottom:1px solid var(--border);font-variant-numeric:tabular-nums}
 .mono{font-family:var(--mono)}
+.cb{width:34px;text-align:center}
+input[type=checkbox]{width:15px;height:15px;accent-color:var(--accent);cursor:pointer}
+tr.selected{background:color-mix(in srgb,var(--accent) 9%,transparent)}
+.toolbar{display:flex;align-items:center;gap:10px;margin-bottom:12px;flex-wrap:wrap}
 .btn{display:inline-flex;align-items:center;gap:6px;padding:7px 14px;border-radius:8px;border:1px solid var(--border);background:var(--card2);color:var(--text);font-size:13px;font-weight:500;cursor:pointer;transition:background .12s,border-color .12s}
 .btn:hover{border-color:var(--accent)}
 .btn:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
@@ -827,10 +850,6 @@ details .body{padding:16px 18px}
 <div class="hero-count"><span class="count-label">до обновления</span><span class="count" id="countdown">—</span></div>
 <div class="hero-meta" id="meta">загрузка…</div>
 </section>
-<section class="card">
-<h2>ПК × LUN</h2>
-<table><thead><tr><th>ПК</th><th>Клон</th><th>Создан</th><th>До обновления</th><th></th></tr></thead><tbody id="pcs-body"></tbody></table>
-</section>
 <div class="grid">
 <section class="card">
 <h2>Настройки</h2>
@@ -847,27 +866,51 @@ details .body{padding:16px 18px}
 <button class="btn" type="button" id="check-upd">Проверить обновления</button>
 <div class="msg" id="upd-msg"></div>
 </section>
-<section class="card">
-<h2>Ручное создание</h2>
-<form id="create">
-<label class="check"><input type="checkbox" id="all-pcs"> Все</label>
-<div id="pc-list" style="margin:8px 0">загрузка…</div>
-<button class="btn btn-primary" type="submit">Выполнить</button> <span class="msg" id="create-msg"></span>
-</form>
-</section>
 </div>
+<section class="card">
+<h2>ПК × LUN</h2>
+<div class="toolbar">
+<button class="btn" type="button" id="sel-all">Выбрать все</button>
+<button class="btn" type="button" id="sel-none">Снять</button>
+<button class="btn btn-primary" type="button" id="exec">Выполнить</button>
+<span class="msg" id="create-msg"></span>
+</div>
+<table><thead><tr><th class="cb"><input type="checkbox" id="head-cb" aria-label="Выбрать все строки"></th><th>ПК</th><th>Клон</th><th>Создан</th><th>До обновления</th><th></th></tr></thead><tbody id="pcs-body"></tbody></table>
+</section>
 <details class="card" id="history"><summary>История событий</summary><div class="body" id="history-body">—</div></details>
 <details class="card" id="tasks"><summary>Очередь задач</summary><div class="body" id="tasks-body">—</div></details>
 </main>
 <script>
 const $=(s)=>document.querySelector(s);
-let interval=360,lastAvail='',managedSet=new Set();
+let interval=360;
+const selected=new Set();
+function isSel(n){return selected.has(String(n).toLowerCase());}
+function setSel(n,v){const k=String(n).toLowerCase();if(v)selected.add(k);else selected.delete(k);}
 function pad(n){return n<10?'0'+n:''+n;}
 function fmtHMS(ts){const d=new Date(ts*1000);return pad(d.getHours())+':'+pad(d.getMinutes())+':'+pad(d.getSeconds());}
 function fmtAgo(ts,now){if(!ts||!now)return '—';const d=now-ts;if(d<0)return '—';if(d<60)return d+' с назад';if(d<3600)return Math.floor(d/60)+' мин назад';if(d<86400)return Math.floor(d/3600)+' ч '+Math.floor((d%3600)/60)+' мин назад';return Math.floor(d/86400)+' дн назад';}
 function fmtDur(d){if(d<60)return d+' с';if(d<3600)return Math.floor(d/60)+' мин '+pad(d%60)+' с';if(d<86400)return Math.floor(d/3600)+' ч '+Math.floor((d%3600)/60)+' мин';return Math.floor(d/86400)+' дн '+Math.floor((d%86400)/3600)+' ч';}
 function countdown(target,now){if(!target||!now)return{t:'—',c:''};const d=target-now;if(d<=0)return{t:'просрочено на '+fmtDur(-d),c:'err'};if(d<3600)return{t:fmtDur(d),c:'warn'};return{t:fmtDur(d),c:'ok'};}
-function sortNames(a){return a.slice().sort((x,y)=>x.localeCompare(y,undefined,{numeric:true}));}
+function syncHead(){
+ const cbs=[...document.querySelectorAll('#pcs-body input[type=checkbox]')];
+ const all=cbs.length>0&&cbs.every(c=>c.checked);
+ const head=$('#head-cb');head.checked=all;head.indeterminate=!all&&cbs.some(c=>c.checked);
+}
+function renderTable(pcs,now){
+ const tb=$('#pcs-body');tb.innerHTML='';
+ pcs.forEach(p=>{
+  const next=p.created_at?p.created_at+interval*60:null;
+  const pc=countdown(next,now);
+  const tr=document.createElement('tr');
+  if(isSel(p.name))tr.className='selected';
+  tr.innerHTML='<td class="cb"><input type="checkbox" data-pc="'+p.name+'" '+(isSel(p.name)?'checked':'')+' aria-label="Выбрать '+p.name+'"></td>'
+   +'<td>'+p.name+'</td><td class="mono">'+(p.version||'—')+'</td><td>'+fmtAgo(p.created_at,now)+'</td>'
+   +'<td><span class="count '+pc.c+'" style="font-size:13px">'+pc.t+'</span></td>'
+   +'<td>'+(p.rollback?'<button class="btn" data-rb="'+p.name+'">Откат</button>':'')+'</td>';
+  tb.appendChild(tr);
+ });
+ syncHead();
+}
 async function refresh(){
  try{
   const s=await (await fetch('/api/status')).json();
@@ -882,26 +925,8 @@ async function refresh(){
   if(s.last_error)meta+=' · <span class="err">Ошибка: '+s.last_error+'</span>';
   $('#meta').innerHTML=meta;
   const pcs=(s.pcs||[]).slice().sort((a,b)=>a.name.localeCompare(b.name,undefined,{numeric:true}));
-  const tb=$('#pcs-body');tb.innerHTML='';
-  pcs.forEach(p=>{
-   const next=p.created_at?p.created_at+interval*60:null;
-   const pc=countdown(next,now);
-   const tr=document.createElement('tr');
-   tr.innerHTML='<td>'+p.name+'</td><td class="mono">'+(p.version||'—')+'</td><td>'+fmtAgo(p.created_at,now)+'</td><td><span class="count '+pc.c+'" style="font-size:13px">'+pc.t+'</span></td><td>'+(p.rollback?'<button class="btn" data-rb="'+p.name+'">Откат</button>':'')+'</td>';
-   tb.appendChild(tr);
-  });
-  const avail=(s.available_pcs||[]);const key=avail.join(',');
-  if(key!==lastAvail){lastAvail=key;renderPcList(avail);}
+  renderTable(pcs,now);
  }catch(e){$('#meta').innerHTML='<span class="err">'+e+'</span>';}
-}
-function renderPcList(available){
- const box=$('#pc-list');box.innerHTML='';
- if(!available.length){box.textContent='нет обнаруженных ПК';return;}
- sortNames(available).forEach(name=>{
-  const label=document.createElement('label');label.className='check';
-  const cb=document.createElement('input');cb.type='checkbox';cb.value=name;cb.checked=managedSet.has(name.toLowerCase());
-  label.appendChild(cb);label.appendChild(document.createTextNode(' '+name));box.appendChild(label);
- });
 }
 async function loadVersion(){try{const h=await (await fetch('/health')).json();$('#version').textContent='v'+h.version;}catch(e){}}
 async function loadCfg(){
@@ -909,21 +934,28 @@ async function loadCfg(){
  $('#f-interval').value=c.interval_minutes;$('#f-source').value=c.source_zvol;
  document.querySelector('[name=cleanup_enabled]').checked=!!c.cleanup_enabled;
  document.querySelector('[name=auto_update]').checked=!!c.auto_update;
- const s=await (await fetch('/api/status')).json();
- managedSet=new Set((s.available_pcs||[]).map(x=>x.toLowerCase()));
- renderPcList(s.available_pcs||[]);$('#all-pcs').checked=true;
 }
 $('#cfg').addEventListener('submit',async ev=>{ev.preventDefault();const f=ev.target;
  const body={interval_minutes:+f.interval_minutes.value,source_zvol:f.source_zvol.value,cleanup_enabled:f.cleanup_enabled.checked,auto_update:f.auto_update.checked};
  const r=await fetch('/api/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
  $('#save-msg').textContent=r.ok?'сохранено':'ошибка';});
-$('#all-pcs').addEventListener('change',ev=>{document.querySelectorAll('#pc-list input').forEach(cb=>{cb.checked=ev.target.checked;});});
+$('#pcs-body').addEventListener('change',ev=>{
+ const cb=ev.target.closest('input[type=checkbox]');if(!cb)return;
+ setSel(cb.dataset.pc,cb.checked);
+ const tr=cb.closest('tr');if(tr)tr.classList.toggle('selected',cb.checked);
+ syncHead();});
+$('#head-cb').addEventListener('change',ev=>{
+ document.querySelectorAll('#pcs-body input[type=checkbox]').forEach(cb=>{cb.checked=ev.target.checked;setSel(cb.dataset.pc,ev.target.checked);});
+ document.querySelectorAll('#pcs-body tr').forEach(tr=>tr.classList.toggle('selected',ev.target.checked));});
+$('#sel-all').addEventListener('click',()=>{const h=$('#head-cb');h.checked=true;h.dispatchEvent(new Event('change'));});
+$('#sel-none').addEventListener('click',()=>{const h=$('#head-cb');h.checked=false;h.dispatchEvent(new Event('change'));});
+$('#exec').addEventListener('click',async()=>{
+ const msg=$('#create-msg');
+ if(!selected.size){msg.textContent='ничего не выбрано';return;}
+ const r=await fetch('/api/create',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({pcs:[...selected]})});
+ msg.textContent=r.ok?'выполняется…':'ошибка';});
 $('#pcs-body').addEventListener('click',async ev=>{const b=ev.target.closest('button[data-rb]');if(!b)return;b.disabled=true;
  await fetch('/api/rollback',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({pc:b.dataset.rb})});await refresh();});
-$('#create').addEventListener('submit',async ev=>{ev.preventDefault();
- const checked=[...document.querySelectorAll('#pc-list input:checked')].map(cb=>cb.value);
- const r=await fetch('/api/create',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({pcs:checked})});
- $('#create-msg').textContent=r.ok?'выполняется…':'ошибка';if(r.ok)managedSet=new Set(checked.map(s=>s.toLowerCase()));});
 async function checkUpdates(){
  const msg=$('#upd-msg');msg.textContent='проверка…';
  let r;try{r=await (await fetch('/api/updates/check')).json();}catch(e){msg.textContent='ошибка проверки';return;}
@@ -1137,14 +1169,12 @@ async fn post_create(
         .and_then(|x| x.as_array())
         .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
         .unwrap_or_default();
+    // Manual recreate for the selected PCs only: stored as a one-off manual
+    // selection (taken and cleared by the scheduler), so the schedule keeps
+    // managing all PCs regardless of this choice.
     {
-        let mut cur = ws.config.write().await;
-        // the checked set becomes the managed list: scheduled cycles recreate
-        // exactly these PCs; an empty list means all.
-        cur.managed_pcs = pcs;
-        if let Err(e) = cur.save(&ws.config_path) {
-            tracing::warn!("config save failed: {e}");
-        }
+        let mut m = ws.manual.lock().await;
+        *m = pcs;
     }
     ws.notify.notify_one();
     axum::http::StatusCode::OK
