@@ -69,6 +69,10 @@ struct WebState {
     notify: Arc<tokio::sync::Notify>,
     /// Per-PC switch states, for the manual rollback endpoint.
     deferred: DeferredState,
+    /// Cached TrueNAS server clock: (epoch_secs, fetched_at). The dashboard's
+    /// relative times are computed against this so they follow the TrueNAS
+    /// server clock, not the local container clock.
+    server_clock: Arc<tokio::sync::Mutex<(u64, std::time::Instant)>>,
 }
 
 fn state_path() -> PathBuf {
@@ -686,6 +690,10 @@ async fn main() {
         config_path: config_path.clone(),
         notify: notify.clone(),
         deferred: deferred.clone(),
+        server_clock: Arc::new(tokio::sync::Mutex::new((
+            0,
+            std::time::Instant::now() - std::time::Duration::from_secs(60),
+        ))),
     };
     let app = Router::new()
         .route("/", get(dashboard))
@@ -1039,14 +1047,33 @@ async fn post_create(
 }
 
 async fn get_status(State(ws): State<WebState>) -> Json<serde_json::Value> {
-    let s = ws.status.read().await;
-    let mut val = serde_json::to_value(&*s).unwrap_or_default();
+    let mut val = {
+        let s = ws.status.read().await;
+        serde_json::to_value(&*s).unwrap_or_default()
+    };
     val["memory_kb"] = serde_json::json!(read_rss_kb());
-    // server clock: the dashboard must not trust the local machine's clock
-    val["now"] = serde_json::json!(now_secs());
-    // server clock epoch: the dashboard corrects its countdown for the
-    // server-vs-browser clock offset with it.
-    val["server_now"] = serde_json::json!(now_secs());
+    // Reference clock: the TrueNAS server's clock (cached, refreshed at most
+    // every 30s). Falls back to the local clock when TrueNAS is unreachable, so
+    // the dashboard never goes blank.
+    let now = {
+        let mut g = ws.server_clock.lock().await;
+        if g.0 == 0 || g.1.elapsed() > std::time::Duration::from_secs(30) {
+            let host = {
+                let c = ws.config.read().await;
+                c.truenas_host.clone()
+            };
+            if let Some(t) = clonesvc::truenas::truenas_server_now(&host).await {
+                *g = (t, std::time::Instant::now());
+            }
+        }
+        if g.0 > 0 {
+            g.0
+        } else {
+            now_secs()
+        }
+    };
+    val["now"] = serde_json::json!(now);
+    val["server_now"] = serde_json::json!(now);
     Json(val)
 }
 

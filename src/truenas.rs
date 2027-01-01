@@ -5,6 +5,58 @@ use std::sync::Arc;
 /// TrueNAS defaults new extents to 512, the game disks expect 4096.
 const LB_SIZE: i64 = 4096;
 
+/// TrueNAS server's current time (epoch seconds), read from the HTTP `Date`
+/// response header of a lightweight request. The dashboard uses this as its
+/// reference clock so relative times ("назад", "до обновления") match the
+/// TrueNAS server clock rather than a possibly-skewed local container clock.
+pub async fn truenas_server_now(host: &str) -> Option<u64> {
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(10))
+        .build()
+        .ok()?;
+    let res = client
+        .get(format!("{}/api/v2.0/system/info", host.trim_end_matches('/')))
+        .send()
+        .await
+        .ok()?;
+    let date = res.headers().get(reqwest::header::DATE)?.to_str().ok()?;
+    parse_http_date(date)
+}
+
+/// Parse an RFC 7231 IMF-fixdate ("Wed, 31 Dec 2026 23:00:00 GMT") to epoch
+/// seconds. The weekday prefix and trailing zone are tolerated; the day may be
+/// one or two digits. Returns None when the shape is unrecognised.
+fn parse_http_date(s: &str) -> Option<u64> {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let toks: Vec<&str> = s.split_whitespace().collect();
+    let mi = toks
+        .iter()
+        .position(|t| MONTHS.iter().any(|m| m.eq_ignore_ascii_case(t)))?;
+    if mi == 0 || mi + 2 >= toks.len() {
+        return None;
+    }
+    let day: u64 = toks[mi - 1].parse().ok()?;
+    let month = (MONTHS.iter().position(|m| m.eq_ignore_ascii_case(toks[mi]))? as u64) + 1;
+    let year: u64 = toks[mi + 1].parse().ok()?;
+    let tp: Vec<&str> = toks[mi + 2].split(':').collect();
+    if tp.len() != 3 {
+        return None;
+    }
+    let hh: u64 = tp[0].parse().ok()?;
+    let mm: u64 = tp[1].parse().ok()?;
+    let ss: u64 = tp[2].parse().ok()?;
+    // days from epoch (Howard Hinnant), same arithmetic as parse_iso_epoch.
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y / 400;
+    let yoe = y - era * 400;
+    let doy = (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468;
+    Some(days * 86400 + hh * 3600 + mm * 60 + ss)
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct SystemInfo {
     pub hostname: String,
@@ -1212,6 +1264,17 @@ mod tests {
         let j = serde_json::to_string(&s).unwrap();
         let d: Snapshot = serde_json::from_str(&j).unwrap();
         assert_eq!(d, s);
+    }
+
+    #[test]
+    fn parse_http_date_parses_imf_fixdate() {
+        let a = parse_http_date("Wed, 31 Dec 2026 23:00:00 GMT").unwrap();
+        let b = parse_http_date("31 Dec 2026 23:00:00 GMT").unwrap();
+        assert_eq!(a, b, "weekday prefix is optional");
+        let y2026 = parse_http_date("Thu, 01 Jan 2026 00:00:00 GMT").unwrap();
+        let y2027 = parse_http_date("Fri, 01 Jan 2027 00:00:00 GMT").unwrap();
+        assert!(a > y2026 && a < y2027, "date ordering");
+        assert!(parse_http_date("garbage").is_none());
     }
 
     #[tokio::test]
